@@ -5,6 +5,7 @@ import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from 'jose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { KeyRetirementJob } from '../src/modules/keys/key-retirement.job.js';
+import { IMPLEMENTED_METHOD_IDS } from '../src/modules/methodology/implemented-methods.js';
 import { SERVICE } from '../src/service.js';
 import {
   startTestService,
@@ -117,7 +118,7 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
     expect(forged.statusCode).toBe(401);
   });
 
-  it('serves the methodology (no catalog method) to a signed-in user', async () => {
+  it('serves the 13 security methods of the catalog to a signed-in user', async () => {
     const admin = await service.loginAdmin();
     const response = await service.app.inject({
       method: 'GET',
@@ -125,7 +126,29 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
       headers: admin.headers,
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ service: SERVICE.name, methods: [] });
+    const body = response.json<{
+      service: string;
+      methods: {
+        id: string;
+        catalogued: boolean;
+        domain: string;
+        status: string;
+        references: { id: string }[];
+      }[];
+    }>();
+    expect(body.service).toBe(SERVICE.name);
+    expect(body.methods.map((method) => method.id).sort()).toEqual(
+      [...IMPLEMENTED_METHOD_IDS].sort(),
+    );
+    expect(body.methods).toHaveLength(13);
+    for (const method of body.methods) {
+      expect(method, method.id).toMatchObject({
+        catalogued: true,
+        domain: 'security',
+        status: 'implemented',
+      });
+      expect(method.references.length, method.id).toBeGreaterThan(0);
+    }
   });
 
   it('issues access tokens that verify against the served JWKS', async () => {

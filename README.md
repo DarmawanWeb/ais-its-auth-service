@@ -188,7 +188,7 @@ validated per segment: a malformed `:id` answers `400 VALIDATION_FAILED` with th
 | `GET`    | `/api/v2/auth/sessions`                                                                                    | signed-in user                                                               | own active sessions (`current` flag)                                                                                                                                                             |
 | `DELETE` | `/api/v2/auth/sessions/:id`                                                                                | signed-in user                                                               | revoke one own session                                                                                                                                                                           |
 | `POST`   | `/api/v2/auth/keys/rotate`                                                                                 | `super_admin` (kit `@RequirePlatformAdmin()`: `403 PLATFORM_ADMIN_REQUIRED`) | `{ kid, previousKid, createdAt }`                                                                                                                                                                |
-| `GET`    | `/api/v2/auth/verify`                                                                                      | public route, validates the bearer token                                     | `200` with `X-User-Id`, `X-Org-Id`, `X-Roles` (Traefik `forwardAuth`), else `401`                                                                                                                |
+| `GET`    | `/api/v2/auth/verify`                                                                                      | public route, validates the bearer token and that its session is active      | `200` with `X-User-Id`, `X-Org-Id`, `X-Roles` (Traefik `forwardAuth`), else `401` (also for the token of an ended session)                                                                       |
 | `GET`    | `/api/v2/auth/methodology`                                                                                 | signed-in user                                                               | catalog methods implemented here (none, see below)                                                                                                                                               |
 | `GET`    | `/.well-known/jwks.json`                                                                                   | public                                                                       | active + retiring public keys (`Cache-Control: max-age=60`)                                                                                                                                      |
 | `GET`    | `/api/v2/me`                                                                                               | signed-in user                                                               | profile, memberships, active org, roles, permissions                                                                                                                                             |
@@ -292,13 +292,19 @@ typ="access", iat, exp`; roles are recomputed from the memberships at every refr
 - Audit records: each record stores the names of the actor (user name and e-mail, or the API
   key's name; `null` for `system`), of the organization and a target label (this service's
   targets from its tables: users `Name <e-mail>`, organizations, API keys `Name (sk_<id>)`,
-  invitations by address; other services' targets from the producer's `meta.targetLabel`, else
-  `meta.name`). This service's own records carry the names read when they are written, in the
-  transaction of the change they describe (`Transactions`; `meta.auditLabels`, which the consumer
-  stores as the names and drops from `meta`; deletions are recorded before the row goes), so
-  renames, deletions and a relay or consumer backlog (NATS outage, lag) do not change them. Other
-  services' records get the names as they are when the record arrives (a rename or deletion
-  before that shows the new name or none). Rows of 0.1.0 have no stored names: the API shows the
+  invitations by address). Names a producer captured when it wrote the record travel in
+  `audit.recorded.v1` `labels` (contracts 0.4.1) and win over the names as they are when the record
+  arrives: from other services only `labels.targetLabel`, and only for target types this service
+  does not own (a service cannot name auth's users, organizations, keys or invitations, nor an
+  actor or organization); from this service every name. This service's own records carry all four
+  names read when they are written, in the transaction of the change they describe
+  (`Transactions`; deletions are recorded before the row goes), so renames, deletions and a relay
+  or consumer backlog (NATS outage, lag) do not change them. Names a record does not state are
+  resolved when it arrives (a rename or deletion before that shows the new name or none); a
+  foreign target without `labels.targetLabel` falls back to the producer's `meta.targetLabel`, else
+  `meta.name`. Records written by auth 0.2.0 carry their names in `meta.auditLabels` instead, which
+  the consumer still stores as the names and drops from `meta`. Rows of 0.1.0 have no stored
+  names: the API shows the
   current names of their actor and organization (no target label). `actorEmail` filters on the
   same value, case-insensitively; `actionPrefix` matches literally (`_` and `%` are no
   wildcards). The CSV export prefixes cells
@@ -373,6 +379,8 @@ values).
 | `DATABASE_POOL_MAX` / `DATABASE_STATEMENT_TIMEOUT_MS` | `10` / `30000`                                       |                                                                                                                                                                                                                                                                |
 | `DB_MIGRATE_ON_BOOT`                                  | `true`                                               | also `pnpm migrate`                                                                                                                                                                                                                                            |
 | `NATS_URL`                                            | `nats://localhost:4222`                              | comma separated list allowed                                                                                                                                                                                                                                   |
+| `NATS_USER` / `NATS_PASSWORD`                         | unset                                                | NATS credentials (secret; or `NATS_TOKEN`, `NATS_CREDS_FILE`, `NATS_NKEY_SEED`; kit 0.3.2); production: required (warning at connect otherwise, unless `NATS_ALLOW_ANONYMOUS=true` for a bus protected otherwise)                                              |
+| `NATS_TLS_CA_FILE`                                    | unset                                                | CA bundle of the NATS server certificate (`tls://` URLs with a private CA)                                                                                                                                                                                     |
 | `NATS_DURABLE_PREFIX`                                 | empty                                                | prefix of durable names (test suites)                                                                                                                                                                                                                          |
 | `REDIS_URL`                                           | `redis://localhost:6379`                             | throttles and single-use MFA markers                                                                                                                                                                                                                           |
 | `AUTH_ISSUER` / `AUTH_AUDIENCE`                       | `ais-its-auth` / `ais-its-api`                       | `iss` / `aud` of issued tokens (MFA tokens: `<aud>:mfa`)                                                                                                                                                                                                       |
@@ -432,9 +440,12 @@ open http://localhost:3001/docs                                  # Swagger UI
   fallback, API key generation/parsing/hashing (contracts `hashApiKey`), secret matching during a
   rotation's grace period and the key life cycle, TOTP (RFC 6238 vectors), origin policy, cookie
   attributes and which refresh failures clear the cookie, the client IP case table of
-  `clientInfo`, storable audit text, audit labels (captured names in `meta`, their shape) and the
-  never-storable SQLSTATE classes, the audit consumer (captured names of own records only,
-  labels, duplicates, dead-lettering, transient retries), the CSV export (quoting,
+  `clientInfo`, storable audit text, audit labels (which sent `labels` are trusted from which
+  source, stated `null`s, the 0.2.0 `meta.auditLabels` shape) and the never-storable SQLSTATE
+  classes, the audit consumer (`labels` of other services for their own targets only, every name
+  of own records, 0.2.0 records, duplicates, dead-lettering, transient retries), the session
+  liveness check (cache time and size, forgotten sessions, database failures logged without bound
+  values) and its interceptor, the methodology list (the 13 `security` methods of the catalog), the CSV export (quoting,
   formula neutralization, file name), audited transactions (`Transactions`: records on the
   transaction's connection with the names read in the transaction, the relay woken only after a
   commit that queued some, nothing queued after a rollback), the CLI failure log (no sealed MFA
@@ -447,7 +458,8 @@ open http://localhost:3001/docs                                  # Swagger UI
   [`test/support/global-setup.ts`](test/support/global-setup.ts); each file starts from emptied
   tables. Covered: health/migrations/hypertable policies, bootstrap, JWKS verification with `jose`,
   rotation and post-grace retirement, forwardAuth headers, login cookie flags, refresh rotation and
-  reuse detection, transient refresh failures keeping the cookie, logout, sessions, switch-org,
+  reuse detection (the stolen family's access token refused by `/me` and `/auth/verify`), transient
+  refresh failures keeping the cookie, logout (its access token refused), sessions, switch-org,
   sign-in with a malformed `X-Forwarded-For`, throttling (per e-mail and per IP), disabled
   accounts, MFA with real TOTP codes, forgot/reset (asserting the `NOTIFY` event, single use, no
   hashing for bad links, per-IP throttle, a reset racing a disable held by a second connection),
@@ -463,7 +475,9 @@ open http://localhost:3001/docs                                  # Swagger UI
   `PATCH { name: null }` and malformed path ids (`400` with `field`), the audit consumer
   (idempotent on redelivery, NUL characters, captured names of users, API keys, organizations and
   targets, names of the write time across a rename, a withdrawal and a deletion before the
-  records are stored, the fallback for rows without names, a never-storable record dead-lettered at its first
+  records are stored, the `labels.targetLabel` of another service in the list and the CSV export, a
+  foreign label for a user of this service ignored, a record of auth 0.2.0 with its
+  `meta.auditLabels`, the fallback for rows without names, a never-storable record dead-lettered at its first
   delivery), filters by action prefix and actor e-mail, the action facet, the streamed CSV export
   over several batches (headers, CORS exposure, tenancy), the audited demo seed, `GET /audit-logs`
   tenancy, `KEY_ENCRYPTION_SECRET` rotation, database error hygiene (a failed password write
@@ -503,7 +517,10 @@ TESTCONTAINERS_RYUK_DISABLED=true pnpm test:int          # TEST_LOG_LEVEL=debug 
   `aisits_auth_logins_total{outcome}`, `aisits_auth_token_refreshes_total{outcome}` (watch
   `reuse_detected`), `aisits_auth_emails_requested_total{template,outcome}`,
   `aisits_auth_api_key_introspections_total{outcome}`,
-  `aisits_auth_audit_logs_persisted_total{source,outcome}`, `aisits_audit_failures_total` (only
+  `aisits_auth_audit_logs_persisted_total{source,outcome}`,
+  `aisits_auth_session_checks_total{outcome}` (session lookups of verified access tokens: `active`,
+  `ended` — tokens refused because their session ended —, `error` — accepted unchecked while the
+  database failed), `aisits_audit_failures_total` (only
   `auth.login.failed` can fail this way now) and the kit's outbox metrics
   `aisits_outbox_relayed_total{type,outcome}`, `aisits_outbox_pending`,
   `aisits_outbox_oldest_pending_seconds`, `aisits_outbox_retrying_rows`,
@@ -569,12 +586,18 @@ TESTCONTAINERS_RYUK_DISABLED=true pnpm test:int          # TEST_LOG_LEVEL=debug 
 can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once; records that
     failed `maxDeliver` times on transient errors carry the last error and can be republished once
     the cause is fixed.
+- **Upgrading from 0.2.0** (rolling updates are fine; no migration): 0.2.1 sends the names of its
+  records in `audit.recorded.v1` `labels` (contracts 0.4.1) instead of `meta.auditLabels`, and
+  still reads `meta.auditLabels` from 0.2.0 records left in the outbox or the stream. While both
+  versions run, a 0.2.0 consumer replica ignores `labels` (it strips unknown members) and stores
+  such a record with the names as they are when it arrives; a 0.2.0 replica also accepts the access
+  tokens of ended sessions until they expire.
 - **Upgrading from 0.1.0** (rolling updates are fine): migrations `0003` and `0004` only add
   nullable columns and a `CHECK`, and `0005` creates the `outbox` table, so 0.1.0 replicas keep
   working on the upgraded schema (they ignore the outbox and publish their own records best effort;
   0.2.0 replicas relay the queued ones). While both versions run, a 0.1.0 replica stores audit
   records without names (the API then shows the current names; records of 0.2.0 replicas keep
-  their `meta.auditLabels` there), does not enforce `expiresAt` or
+  their captured names there), does not enforce `expiresAt` or
   the grace period of a rotation (a rotated key's replaced
   secret stops working at once there; an expired key still passes), and answers the new routes
   (`/audit-logs/actions`, `/audit-logs.csv`, `/organizations/stats`, `…/invitations/:id/resend`,
@@ -583,6 +606,21 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
 
 ## Spec notes and deviations
 
+- **Ended sessions end their access tokens here (0.2.1)** — spec §8.2 verifies access tokens
+  statelessly, so a token outlived its session for the rest of its `ACCESS_TOKEN_TTL` (15 min):
+  after logout, `DELETE /auth/sessions/:id`, refresh token reuse (the family revoked because a token
+  was stolen), a disabled account, a removed member or a deleted organization. This service now
+  checks the token's session (`sid`) against its `sessions` table on its own routes (a global
+  interceptor after the kit's guard) and in `GET /auth/verify` (the gateway's `forwardAuth` for
+  `/tiles` and `/api/v1`): the token of an ended session answers `401 UNAUTHORIZED`
+  (`WWW-Authenticate: Bearer error="invalid_token"`). Sessions found active are remembered for 5 s
+  per replica (a map pan's tile burst costs one lookup), so an ending reaches another replica within
+  that time; the replica that ends a session by logout, `DELETE /auth/sessions/:id` or reuse
+  detection forgets it at once. A database failure keeps the stateless answer (logged, counted in
+  `auth_session_checks_total{outcome="error"}`). **The other services still verify statelessly:**
+  there the token of an ended session keeps working until it expires (at most `ACCESS_TOKEN_TTL`),
+  and only the refresh fails. An opt-in check in the kit (or a shared revocation list) would close
+  that window platform-wide; spec §8.3 should name it.
 - **Who grants `ais:ingest`** — spec §8.1/§8.4 list the scope but do not say who may grant it.
   The ingestor accepts any key holding it, whatever the key's organization, and the AIS feed is
   shared by every tenant (§8.5), so this service reserves it to super admins
@@ -602,10 +640,10 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
   table this service owns) instead of publishing them through `AUDIT`: the CLI runs without NATS
   and the records commit with the seeded data.
 - **Audit log additions (0.2.0)** — `audit_logs` stores four columns beyond the `audit.recorded.v1`
-  fields (`actor_name`, `actor_email`, `org_name`, `target_label`), filled by the consumer from this
-  service's tables when a record arrives. `audit.recorded.v1` has no label field, so other services'
-  targets are named only through the producer's `meta.targetLabel` (or `meta.name`, which most
-  producers already send); a `targetLabel` field in the contracts would be the clean fix. New read
+  fields (`actor_name`, `actor_email`, `org_name`, `target_label`), filled by the consumer from the
+  record's `labels` (contracts 0.4.1, trusted as described under _Operations_) and from this
+  service's tables when a record arrives; producers that do not send `labels` yet are named through
+  their `meta.targetLabel` (or `meta.name`). New read
   routes beyond §13.1: `GET /audit-logs/actions`, `GET /audit-logs.csv`, the `actorEmail` and
   `actionPrefix` filters.
 - **Audit outbox (0.2.0)** — the kit's `outbox` table (migration `0005`) is not in the §13.1 table
@@ -633,7 +671,7 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
 
 ## Legacy parity notes
 
-The MVP (`/home/user/seemp-ref/be-legacy`) had no working authentication: its routes did not wire
+The MVP (`ais-its-mvp-api`, `legacy/be` of the central repository) had no working authentication: its routes did not wire
 an auth controller; only `src/validation/auth.validation.ts` (register/login rules) and
 `src/utils/jwt.ts` (HS256 access/refresh JWTs from `JWT_SECRET` / `REFRESH_TOKEN_SECRET`) and the
 Postman collection `2. Auth` (`register`, `login`, `logout {userId}`) exist. v2 replaces it
@@ -650,37 +688,38 @@ entirely (spec §15.6 "authentication everywhere"):
 
 ## Methodology & references
 
-The auth service implements **no method of the methodology catalog**
+The auth service implements the **13 `security` methods** of the methodology catalog
 ([`docs/references/methods.json`](../../docs/references/methods.json), described in
-[`docs/METHODOLOGY.md`](../../docs/METHODOLOGY.md)): contracts 0.4.0 added the `security` domain to
-the catalog, but no `security.*` method is catalogued yet, so `GET /api/v2/auth/methodology`
-lists no method and no source carries a `@method` tag (tags follow once the methodology owner
-catalogues the ids proposed below). The security rules and thresholds of this service are
-traceable to their standards instead (TSDoc `@see` on each domain function):
+[`docs/METHODOLOGY.md` §21](../../docs/METHODOLOGY.md#security.password_hashing)), listed by
+`GET /api/v2/auth/methodology` ([`implemented-methods.ts`](src/modules/methodology/implemented-methods.ts)):
+twelve implemented here, each tagged `@method <id>` in the TSDoc of its implementing symbol
+(`pnpm references:verify` in the contracts repository checks the tags against the catalog), and
+`security.api_key_hashing`, the SHA-256 of API keys that the contracts package implements
+(`hashApiKey`) and auth applies when it issues and rotates keys. The TSDoc of each symbol also
+cites its standards (`@see`).
 
-| Rule (file)                                                                                                                            | Value                                                             | Sources                                                                                                                                                                                                                                                                 |
-| -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Password hashing ([`password-hashing.ts`](src/domain/password-hashing.ts))                                                             | argon2id m = 19 456 KiB, t = 2, p = 1, 16-byte salt, 32-byte hash | [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id), [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106)                                                                                     |
-| Password policy ([`password-policy.ts`](src/domain/password-policy.ts))                                                                | ≥ 10 code points, a letter and a digit, ≤ 128                     | spec §13.1, [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html)                                                                                                                                                                                           |
-| Login throttling ([`auth-throttle.service.ts`](src/modules/throttling/auth-throttle.service.ts))                                       | 5 / 15 min per e-mail, 20 / 15 min per IP                         | spec §13.1, [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks)                                                                                                        |
-| Refresh rotation and reuse detection ([`refresh-rotation.ts`](src/domain/refresh-rotation.ts))                                         | revoke the family on reuse                                        | spec §8.3, [RFC 9700 §4.14.2](https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2)                                                                                                                                                                             |
-| Refresh cookie ([`refresh-cookie.ts`](src/domain/refresh-cookie.ts)), Origin check ([`origin-policy.ts`](src/domain/origin-policy.ts)) | HttpOnly, Secure, SameSite=Strict, Path=/api/v2/auth              | spec §8.3, [RFC 6265bis](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html), [OWASP CSRF Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#verifying-origin-with-standard-headers) |
-| Secret encryption ([`secret-box.ts`](src/domain/secret-box.ts))                                                                        | AES-256-GCM, 96-bit IV, HKDF-SHA256 per purpose                   | [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf), [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)                                                                                                                    |
-| Signing keys ([`key-material.ts`](src/modules/keys/key-material.ts), [`signing-key-rules.ts`](src/domain/signing-key-rules.ts))        | Ed25519, kid = JWK thumbprint, grace = TTL + 60 s                 | spec §8.2, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037), [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638), [RFC 7517 §5](https://www.rfc-editor.org/rfc/rfc7517#section-5)                                                                                      |
-| TOTP ([`totp.ts`](src/domain/totp.ts))                                                                                                 | SHA-1, 6 digits, 30 s, ±1 step, 160-bit secret                    | [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238), [RFC 4226 §4](https://www.rfc-editor.org/rfc/rfc4226#section-4), [Key URI format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format)                                                               |
-| API keys ([`api-key-material.ts`](src/domain/api-key-material.ts))                                                                     | `sk_<10>_<32>` base62, SHA-256 at rest (contracts `hashApiKey`)   | spec §8.1                                                                                                                                                                                                                                                               |
-| CSV export ([`audit-log-csv.ts`](src/modules/audit-logs/audit-log-csv.ts))                                                             | RFC 4180; `'` before cells starting with `= + - @` TAB CR         | [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection)                                                                                                                                        |
+| Method                                                                                       | Rule (file, symbol)                                                                                                | Value                                                             | Sources                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`security.password_hashing`](../../docs/METHODOLOGY.md#security.password_hashing)           | Password hashing ([`password-hashing.ts`](src/domain/password-hashing.ts) `ARGON2_PARAMETERS`)                     | argon2id m = 19 456 KiB, t = 2, p = 1, 16-byte salt, 32-byte hash | [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id), [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106)                       |
+| [`security.password_policy`](../../docs/METHODOLOGY.md#security.password_policy)             | Password policy ([`password-policy.ts`](src/domain/password-policy.ts) `checkPasswordPolicy`)                      | ≥ 10 code points, a letter and a digit, ≤ 128                     | spec §13.1, [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html)                                                                                                                             |
+| [`security.login_throttle`](../../docs/METHODOLOGY.md#security.login_throttle)               | Login throttling ([`auth-throttle.service.ts`](src/modules/throttling/auth-throttle.service.ts) `THROTTLE_LIMITS`) | 5 / 15 min per e-mail, 20 / 15 min per IP                         | spec §13.1, [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks)                                          |
+| [`security.refresh_rotation`](../../docs/METHODOLOGY.md#security.refresh_rotation)           | Refresh rotation and reuse detection ([`refresh-rotation.ts`](src/domain/refresh-rotation.ts) `decideRefresh`)     | revoke the family on reuse                                        | spec §8.3, [RFC 9700 §4.14.2](https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2)                                                                                                               |
+| [`security.secret_encryption`](../../docs/METHODOLOGY.md#security.secret_encryption)         | Secret encryption ([`secret-box.ts`](src/domain/secret-box.ts) `sealSecret`)                                       | AES-256-GCM, 96-bit IV, HKDF-SHA256 per purpose                   | [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf), [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)                                                      |
+| [`security.signing_key_lifecycle`](../../docs/METHODOLOGY.md#security.signing_key_lifecycle) | Signing keys ([`signing-key-rules.ts`](src/domain/signing-key-rules.ts) `retirementGraceSeconds`)                  | Ed25519, kid = JWK thumbprint, grace = TTL + 60 s                 | spec §8.2, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037), [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638), [RFC 7517 §5](https://www.rfc-editor.org/rfc/rfc7517#section-5)                        |
+| [`security.totp`](../../docs/METHODOLOGY.md#security.totp)                                   | TOTP ([`totp.ts`](src/domain/totp.ts) `verifyTotp`)                                                                | SHA-1, 6 digits, 30 s, ±1 step, 160-bit secret                    | [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238), [RFC 4226 §4](https://www.rfc-editor.org/rfc/rfc4226#section-4), [Key URI format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format) |
+| [`security.api_key_scope_grant`](../../docs/METHODOLOGY.md#security.api_key_scope_grant)     | API key scopes ([`access-rules.ts`](src/domain/access-rules.ts) `grantableScopes`)                                 | `ais:ingest` for super admins only                                | spec §8.1, §8.5                                                                                                                                                                                           |
+| [`security.invitation_consent`](../../docs/METHODOLOGY.md#security.invitation_consent)       | Invitation consent ([`members.service.ts`](src/modules/organizations/members.service.ts) `MembersService.invite`)  | memberships only by accepted invitation                           | spec §8.4                                                                                                                                                                                                 |
+| [`security.client_ip`](../../docs/METHODOLOGY.md#security.client_ip)                         | Client address ([`principals.ts`](src/common/principals.ts) `clientInfo`)                                          | the kit's `clientIp` (IPv4-mapped and zone ids stripped)          | spec §8.5                                                                                                                                                                                                 |
+| [`security.api_key_rotation`](../../docs/METHODOLOGY.md#security.api_key_rotation)           | API key rotation ([`api-key-lifecycle.ts`](src/domain/api-key-lifecycle.ts) `rotationGraceEnd`)                    | grace period of a replaced secret                                 | spec §8.1                                                                                                                                                                                                 |
+| [`security.csv_injection`](../../docs/METHODOLOGY.md#security.csv_injection)                 | CSV export ([`audit-log-csv.ts`](src/modules/audit-logs/audit-log-csv.ts) `csvCell`)                               | RFC 4180; `'` before cells starting with `= + - @` TAB CR         | [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection)                                                                          |
+| [`security.api_key_hashing`](../../docs/METHODOLOGY.md#security.api_key_hashing)             | API key hash (contracts `hashApiKey`, applied in [`api-key-material.ts`](src/domain/api-key-material.ts))          | `sk_<10>_<32>` base62, SHA-256 at rest                            | spec §8.1, [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)                                                                                                                                 |
 
-Proposed catalog ids, should the platform add a `security` domain to the catalog:
-`security.password_hashing`, `security.password_policy`, `security.login_throttle`,
-`security.refresh_rotation`, `security.secret_encryption`, `security.signing_key_lifecycle`,
-`security.totp`, `security.api_key_scope_grant` (`ais:ingest` for super admins only,
-[`access-rules.ts`](src/domain/access-rules.ts)), `security.invitation_consent` (memberships only
-by accepted invitation), `security.client_ip` (the kit's `clientIp`, applied by `clientInfo` in
-[`principals.ts`](src/common/principals.ts)), `security.api_key_rotation` (grace period of a
-replaced secret, [`api-key-lifecycle.ts`](src/domain/api-key-lifecycle.ts)) and
-`security.csv_injection` (formula neutralization of exports,
-[`audit-log-csv.ts`](src/modules/audit-logs/audit-log-csv.ts)).
+Not a catalog method, but traceable the same way: the refresh cookie
+([`refresh-cookie.ts`](src/domain/refresh-cookie.ts): HttpOnly, Secure, SameSite=Strict,
+Path=/api/v2/auth) and the Origin check ([`origin-policy.ts`](src/domain/origin-policy.ts)), after
+spec §8.3, [RFC 6265bis](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html)
+and the
+[OWASP CSRF Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#verifying-origin-with-standard-headers).
 
 ## Contributing
 
@@ -688,3 +727,8 @@ Conventional commits (commitlint), lint-staged on commit (Husky). CI runs format
 unit and integration tests, build, the `openapi.json` freshness check and the image build. Release:
 move the `Unreleased` entries of [CHANGELOG.md](CHANGELOG.md) under the new version, bump
 `package.json`, tag `v<version>`.
+
+## License
+
+Private License ([LICENSE](LICENSE)); `package.json` declares `UNLICENSED`. Use and modification
+are restricted to authorized users only.

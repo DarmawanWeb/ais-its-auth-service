@@ -63,7 +63,10 @@ export type RefreshDecision =
       readonly reason: Exclude<RefreshRejection, 'session_revoked' | 'expired'>;
     };
 
-/** Decides what a presented (known) refresh token leads to at `now`. */
+/**
+ * Decides what a presented (known) refresh token leads to at `now`.
+ * @method security.refresh_rotation
+ */
 export function decideRefresh(
   state: RefreshTokenState,
   now: Date,

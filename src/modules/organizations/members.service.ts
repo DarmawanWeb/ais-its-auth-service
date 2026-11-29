@@ -113,6 +113,7 @@ export class MembersService {
    * @throws {ConflictError} `409 MEMBER_ALREADY_EXISTS` for a member of the organization.
    * @throws {DomainError} `422 ROLE_NOT_GRANTABLE` for roles the organization's kind cannot grant.
    * @throws {RateLimitedError} `429 RATE_LIMITED` beyond the invitation e-mail budget.
+   * @method security.invitation_consent
    */
   async invite(
     orgId: string,

@@ -36,6 +36,7 @@ export function apiKeyStatus(
  *   {@link MAX_ROTATION_GRACE_MIN} (the DTO's bounds): a value that slipped
  *   past validation — `null` compares `<= 0` — must fail the rotation, not
  *   silently end the replaced secret at once.
+ * @method security.api_key_rotation
  */
 export function rotationGraceEnd(
   now: Date,

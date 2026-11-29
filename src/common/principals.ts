@@ -37,6 +37,7 @@ const USER_AGENT_MAX_LENGTH = 512;
  * and IPv6 zone ids stripped, `null` for anything that is not an address,
  * the same rule `AuditService` applies to audit ips), and the user agent.
  * Sessions and every throttle key use this value.
+ * @method security.client_ip
  */
 export function clientInfo(request: ClientRequestFacts): ClientInfo {
   const agent = request.headers?.['user-agent'];

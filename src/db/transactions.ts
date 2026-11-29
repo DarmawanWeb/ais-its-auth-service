@@ -10,7 +10,7 @@ import { Injectable } from '@nestjs/common';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 
-import { withCapturedLabels } from '../domain/audit-labels.js';
+import { withFallback } from '../domain/audit-labels.js';
 import { AuditLabelReader } from './audit-labels.js';
 import type { Executor } from './database.js';
 import * as schema from './schema.js';
@@ -35,10 +35,11 @@ export interface AuditedTransaction {
    * insert), and the change fails with it.
    *
    * The record carries the names of its actor, organization and target as
-   * this transaction sees them when `audit` is called (`meta.auditLabels`,
-   * see `CAPTURED_LABELS_META_KEY`), so a later rename or deletion — even
-   * one before the consumer stores it — does not change them. Call it
-   * before deleting the row it names (e.g. `organization.delete`).
+   * this transaction sees them when `audit` is called (`labels` of
+   * `audit.recorded.v1`; names the caller passes in `entry.labels` win), so
+   * a later rename or deletion — even one before the consumer stores it —
+   * does not change them. Call it before deleting the row it names (e.g.
+   * `organization.delete`).
    */
   readonly audit: AuditRecorder;
 }
@@ -119,8 +120,9 @@ export class Transactions {
 
   /**
    * `entry` with the names of its actor, organization and target as
-   * `executor` sees them now (`meta.auditLabels`), for the same actor and
-   * organization the kit derives (`AuditService.buildRecord`).
+   * `executor` sees them now (`entry.labels`, sent as `audit.recorded.v1`
+   * `labels`), for the same actor and organization the kit derives
+   * (`AuditService.buildRecord`); names the caller already gave win.
    */
   private async labelled(
     executor: Executor,
@@ -130,6 +132,6 @@ export class Transactions {
   ): Promise<AuditEntry> {
     const record = this.audits.buildRecord(entry, principal, request);
     const labels = await this.labels.read(executor, record);
-    return { ...entry, meta: withCapturedLabels(entry.meta, labels) };
+    return { ...entry, labels: withFallback(entry.labels ?? {}, labels) };
   }
 }

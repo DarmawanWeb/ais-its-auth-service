@@ -136,6 +136,29 @@ describe('login, refresh rotation, logout and throttling', () => {
     const successor = await refresh(second);
     expect(successor.statusCode).toBe(401);
     expect(successor.json()).toMatchObject({ code: 'INVALID_REFRESH_TOKEN' });
+
+    // Nor does the access token issued with the stolen family (it would
+    // stay valid for its 15 minutes otherwise): on this service's routes
+    // and at the gateway's forwardAuth (/tiles, /api/v1).
+    const stolen = {
+      authorization: `Bearer ${rotated.json<{ accessToken: string }>().accessToken}`,
+    };
+    const meAfter = await service.app.inject({
+      method: 'GET',
+      url: '/api/v2/me',
+      headers: stolen,
+    });
+    expect(meAfter.statusCode).toBe(401);
+    expect(String(meAfter.headers['www-authenticate'])).toContain(
+      'invalid_token',
+    );
+    const verify = await service.app.inject({
+      method: 'GET',
+      url: '/api/v2/auth/verify',
+      headers: stolen,
+    });
+    expect(verify.statusCode).toBe(401);
+    expect(verify.headers['x-user-id']).toBeUndefined();
   });
 
   it('keeps the refresh cookie and the token when a refresh fails transiently', async () => {
@@ -238,6 +261,15 @@ describe('login, refresh rotation, logout and throttling', () => {
       /^aisits_rt=;.*Max-Age=0/,
     );
     expect((await refresh(session.cookie)).statusCode).toBe(401);
+    // The session's access token ends with it.
+    for (const url of ['/api/v2/me', '/api/v2/auth/verify']) {
+      const after = await service.app.inject({
+        method: 'GET',
+        url,
+        headers: session.headers,
+      });
+      expect(after.statusCode, url).toBe(401);
+    }
     // Idempotent without a session.
     const again = await service.app.inject({
       method: 'POST',
@@ -415,6 +447,12 @@ describe('login, refresh rotation, logout and throttling', () => {
     expect(disabled.statusCode).toBe(200);
     expect(disabled.json()).toMatchObject({ status: 'disabled' });
     expect((await refresh(session.cookie)).statusCode).toBe(401);
+    const stale = await service.app.inject({
+      method: 'GET',
+      url: '/api/v2/auth/verify',
+      headers: session.headers,
+    });
+    expect(stale.statusCode).toBe(401);
     const login = await service.app.inject({
       method: 'POST',
       url: '/api/v2/auth/login',

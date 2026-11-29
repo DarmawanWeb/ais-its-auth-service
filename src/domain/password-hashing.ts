@@ -8,6 +8,7 @@
  * @see docs/PLATFORM_SPEC.md §13.1 (Rules)
  * @see https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id
  * @see https://www.rfc-editor.org/rfc/rfc9106 (Argon2)
+ * @method security.password_hashing
  */
 export const ARGON2_PARAMETERS = Object.freeze({
   /** Memory cost, KiB. */

@@ -24,7 +24,10 @@ export const VERIFIER_CLOCK_TOLERANCE_SECONDS = 30;
 /** Status of a signing key (`signing_keys.status`). */
 export type SigningKeyStatus = 'active' | 'retiring' | 'retired';
 
-/** How long a retiring key stays published after its successor was created, seconds. */
+/**
+ * How long a retiring key stays published after its successor was created, seconds.
+ * @method security.signing_key_lifecycle
+ */
 export function retirementGraceSeconds(accessTokenTtlSeconds: number): number {
   return (
     accessTokenTtlSeconds +

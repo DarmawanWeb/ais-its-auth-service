@@ -35,6 +35,7 @@ import {
   TokenService,
 } from '../tokens/token.service.js';
 import { actorOf } from './audit-actor.js';
+import { SessionLiveness } from './session-liveness.service.js';
 
 /** A new refresh token for the cookie. */
 export interface RefreshCookie {
@@ -92,6 +93,7 @@ export class SessionService {
     private readonly memberships: MembershipsRepository,
     private readonly tokens: TokenService,
     metrics: MetricsService,
+    private readonly liveness: SessionLiveness,
   ) {
     this.refreshes = metrics.counter({
       name: 'auth_token_refreshes_total',
@@ -227,6 +229,7 @@ export class SessionService {
         request,
       );
     });
+    this.liveness.forget(session.id);
   }
 
   private newRefreshToken(now: Date = new Date()): RefreshCookie {
@@ -302,6 +305,9 @@ export class SessionService {
    */
   private refuse(outcome: Extract<RefreshOutcome, { kind: 'refused' }>): never {
     const { user, session, reason } = outcome;
+    // Its access tokens stop at once on this replica (others: within the
+    // liveness cache time).
+    this.liveness.forget(session.id);
     if (reason === 'reuse_detected') {
       this.logger.warn(
         `Refresh token reuse detected: session ${session.id} of user ${user.id} revoked`,

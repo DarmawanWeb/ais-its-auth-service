@@ -232,6 +232,7 @@ export class AuthenticationService {
             action: 'auth.login.failed',
             orgId: null,
             meta: { email, stage, reason },
+            labels: FAILED_LOGIN_LABELS,
           },
           undefined,
           request,
@@ -241,6 +242,19 @@ export class AuthenticationService {
     }
   }
 }
+
+/**
+ * Names of a failed sign-in record (`audit.recorded.v1` `labels`): it has
+ * no actor, organization or target to name (the address tried is in
+ * `meta.email`), and saying so spares the audit consumer a lookup per
+ * attempt during a credential-stuffing run.
+ */
+const FAILED_LOGIN_LABELS = {
+  actorName: null,
+  actorEmail: null,
+  orgName: null,
+  targetLabel: null,
+} as const;
 
 function challengeUsed(): DomainError {
   return new DomainError('INVALID_TOKEN', {

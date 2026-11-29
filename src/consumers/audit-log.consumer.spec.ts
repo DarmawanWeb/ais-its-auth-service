@@ -29,6 +29,10 @@ function envelope(
   targetId = 'row-7',
   source = 'fleet',
   meta: Record<string, unknown> = { fields: ['name'] },
+  extra: {
+    readonly targetType?: string;
+    readonly labels?: Record<string, string | null>;
+  } = {},
 ): ConsumerEnvelope<'auth-audit'> {
   return makeEnvelope<typeof EVENT_TYPES.AUDIT_RECORDED>({
     type: EVENT_TYPES.AUDIT_RECORDED,
@@ -44,11 +48,12 @@ function envelope(
       userAgent: 'test',
       meta,
       at: new Date().toISOString(),
+      ...extra,
     },
   });
 }
 
-/** Names an `auth` record captured when it was written (`meta.auditLabels`). */
+/** Names an `auth` record captured when it was written (`labels`; 0.2.0: `meta.auditLabels`). */
 const CAPTURED: AuditLabels = {
   actorName: 'Admin Lama',
   actorEmail: 'admin@example.com',
@@ -145,6 +150,117 @@ describe('AuditLogConsumer', () => {
     expect(logs.labelsFor).toHaveBeenCalledTimes(1);
     expect(logs.insert).toHaveBeenCalledWith(
       expect.objectContaining({ source: 'fleet', orgName: 'PT Demo', meta }),
+    );
+  });
+
+  it('stores the target label another service sent for its own target, the other names read now', async () => {
+    const { consumer, logs } = consumerWith(() => Promise.resolve(true));
+    const event = envelope(
+      'row-7',
+      'fleet',
+      { fields: ['name'] },
+      {
+        labels: {
+          targetLabel: 'KM Sinar Bahari',
+          // Not this producer's to say: resolved by auth.
+          actorName: 'Spoofed Admin',
+          orgName: 'Spoofed Org',
+        },
+      },
+    );
+    await consumer.onAuditRecorded(event);
+    expect(logs.labelsFor).toHaveBeenCalledTimes(1);
+    expect(logs.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: 'fleet',
+        actorName: 'Siti\uFFFD Rahma',
+        orgName: 'PT Demo',
+        targetLabel: 'KM Sinar Bahari',
+        meta: { fields: ['name'] },
+      }),
+    );
+  });
+
+  it('keeps a null target label another service sent (it has none)', async () => {
+    const { consumer, logs } = consumerWith(() => Promise.resolve(true));
+    logs.labelsFor.mockResolvedValueOnce({
+      ...LABELS,
+      targetLabel: 'from meta',
+    });
+    await consumer.onAuditRecorded(
+      envelope(
+        'row-7',
+        'geo',
+        {},
+        { targetType: 'zone', labels: { targetLabel: null } },
+      ),
+    );
+    expect(logs.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ source: 'geo', targetLabel: null }),
+    );
+  });
+
+  it('ignores target labels other services send for targets of this service', async () => {
+    const { consumer, logs } = consumerWith(() => Promise.resolve(true));
+    await consumer.onAuditRecorded(
+      envelope(
+        newId(),
+        'fleet',
+        {},
+        {
+          targetType: 'user',
+          labels: { targetLabel: 'Spoofed User' },
+        },
+      ),
+    );
+    expect(logs.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ targetLabel: null }),
+    );
+  });
+
+  it('stores the names an own record sent in labels, without reading them again', async () => {
+    const { consumer, logs } = consumerWith(() => Promise.resolve(true));
+    const event = envelope(
+      newId(),
+      'auth',
+      { name: 'Doomed Org D' },
+      {
+        targetType: 'organization',
+        labels: { ...CAPTURED },
+      },
+    );
+    await consumer.onAuditRecorded(event);
+    expect(logs.labelsFor).not.toHaveBeenCalled();
+    expect(logs.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: 'auth',
+        ...CAPTURED,
+        meta: { name: 'Doomed Org D' },
+      }),
+    );
+  });
+
+  it('reads the names an own record leaves out, keeping the ones it states (null included)', async () => {
+    const { consumer, logs } = consumerWith(() => Promise.resolve(true));
+    await consumer.onAuditRecorded(
+      envelope(
+        newId(),
+        'auth',
+        {},
+        {
+          targetType: 'organization',
+          labels: { targetLabel: 'Doomed Org D', actorEmail: null },
+        },
+      ),
+    );
+    expect(logs.labelsFor).toHaveBeenCalledTimes(1);
+    expect(logs.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actorName: 'Siti\uFFFD Rahma',
+        actorEmail: null,
+        orgName: 'PT Demo',
+        targetLabel: 'Doomed Org D',
+      }),
     );
   });
 

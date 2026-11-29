@@ -516,14 +516,15 @@ describe('organizations, invitations and members', () => {
       headers: admin.headers,
     });
     expect(removed.statusCode).toBe(204);
-    // The access token stays valid until it expires (short TTL) …
+    // The session ends with the membership: its access token no longer
+    // works on this service's routes …
     const me = await service.app.inject({
       method: 'GET',
       url: '/api/v2/me',
       headers: session.headers,
     });
-    expect(me.statusCode).toBe(200);
-    // … but the session cannot be refreshed any more.
+    expect(me.statusCode).toBe(401);
+    // … and it cannot be refreshed any more.
     const refresh = await service.app.inject({
       method: 'POST',
       url: '/api/v2/auth/refresh',

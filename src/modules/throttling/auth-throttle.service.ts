@@ -18,6 +18,7 @@ const MINUTE_MS = 60_000;
  *
  * @see docs/PLATFORM_SPEC.md §13.1 (Rules: 5 failures / 15 min per e-mail, 20 / 15 min per IP)
  * @see https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks
+ * @method security.login_throttle
  */
 export const THROTTLE_LIMITS = Object.freeze({
   /** Failed logins per e-mail. */

@@ -6,6 +6,63 @@ All notable changes to `ais-its-auth-service` are documented in this file. The f
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+Patch release: `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
+UPGRADING 0.3.0 -> 0.3.1), the `security` methods of the methodology catalog, and access tokens
+that end with their session on this service's routes and at the gateway. No migration; 0.2.0 and
+0.2.1 replicas can run side by side (see _Upgrading from 0.2.0_ in the README).
+
+### Added
+
+- `LICENSE` (Private License, as the other AIS Maritime Intelligence repositories) and a
+  _License_ section in the README.
+- `GET /api/v2/auth/methodology` lists the 13 `security` methods of the catalog
+  (`IMPLEMENTED_METHOD_IDS`): the 12 implemented here, each tagged `@method <id>` in the TSDoc of
+  its symbol (`ARGON2_PARAMETERS`, `checkPasswordPolicy`, `THROTTLE_LIMITS`, `decideRefresh`,
+  `sealSecret`, `retirementGraceSeconds`, `verifyTotp`, `grantableScopes`, `MembersService.invite`,
+  `clientInfo`, `rotationGraceEnd`, `csvCell`; `pnpm references:verify` in the contracts
+  repository reports no problem), and `security.api_key_hashing` (contracts `hashApiKey`, applied
+  here). The README _Methodology & references_ table links each to `docs/METHODOLOGY.md`.
+- `aisits_auth_session_checks_total{outcome}` (`active`, `ended`, `error`).
+
+### Changed
+
+- Dependencies: contracts `^0.4.1`, kit `^0.3.1` (the lockfile moves both; one copy of contracts).
+- NATS credentials (kit `^0.3.2` with contracts `^0.4.2`, kit UPGRADING 0.3.1 -> 0.3.2; one copy
+  of each in the lockfile): `NATS_USER` + `NATS_PASSWORD`, `NATS_TOKEN`, `NATS_CREDS_FILE` or
+  `NATS_NKEY_SEED`, and `NATS_TLS_CA_FILE` for a private CA (README _Configuration_,
+  `.env.example`). The startup line names the method; a production instance without credentials
+  logs a warning at connect (`NATS_ALLOW_ANONYMOUS=true` for a bus protected otherwise). No code
+  change.
+- `Dockerfile`: the `node:24-alpine` base image is pinned by digest (Dependabot's `docker`
+  updates move it).
+- Audit labels travel in `audit.recorded.v1` `labels` (contracts 0.4.1). Producer: `Transactions`
+  passes the names read in the change's transaction as `entry.labels` (names the caller gives
+  win) instead of `meta.auditLabels`; `withCapturedLabels` is gone; a failed sign-in states that
+  it has no names to look up. Consumer: `labels.targetLabel` of other services is stored for
+  target types this service does not own (users, organizations, API keys and invitations are
+  always named from its tables), every name only from this service itself (`trustedLabelsOf`); a
+  stated `null` is kept, missing names are resolved as before (`labelsFor`, with the producer's
+  `meta.targetLabel` / `meta.name` as fallback for foreign targets). Records of auth 0.2.0 with
+  `meta.auditLabels` are still read and the key is still dropped from the stored `meta`.
+- `openapi.json` regenerated: `POST /auth/keys/rotate` (`@RequirePlatformAdmin()`, no API keys)
+  says that API keys get `401 INVALID_API_KEY`.
+
+### Fixed
+
+- An access token outlived its session for the rest of its 15 minutes: after logout,
+  `DELETE /auth/sessions/:id`, refresh token reuse detection (the stolen family revoked), a disabled
+  account, a removed member or a deleted organization, it still opened this service's routes
+  (`GET /me`, password, MFA, members, API keys) and passed the gateway's `forwardAuth`
+  (`GET /auth/verify`, i.e. `/tiles` and `/api/v1`). Both now check the token's session in the
+  `sessions` table (`SessionLiveness`; a global interceptor after the kit's guard, and
+  `ForwardAuthService`) and answer `401` (`invalid_token`) for an ended one. Sessions found active
+  are remembered for 5 s per replica; the replica that ends a session by logout, `DELETE
+/auth/sessions/:id` or reuse detection forgets it at once; a database failure keeps the
+  stateless answer (logged without bound values, counted). The other services still verify
+  statelessly (README, _Spec notes and deviations_).
+
 ## [0.2.0] - 2026-11-26
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.0 and `@darmawanweb/ais-its-nest` 0.3.0 (the
@@ -209,5 +266,7 @@ expiry and rotation grace periods (see the README, Operations).
   `aisits_auth_audit_logs_persisted_total`; unit and integration tests; OpenAPI document; Docker
   image.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-auth-service/releases/tag/v0.1.0

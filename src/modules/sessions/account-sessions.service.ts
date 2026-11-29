@@ -21,6 +21,7 @@ import {
   type IssuedAccessToken,
   TokenService,
 } from '../tokens/token.service.js';
+import { SessionLiveness } from './session-liveness.service.js';
 
 /** A session of the signed-in user, flagged when it is the calling one. */
 export interface SessionView {
@@ -47,6 +48,7 @@ export class AccountSessionsService {
     private readonly memberships: MembershipsRepository,
     private readonly tokens: TokenService,
     private readonly transactions: Transactions,
+    private readonly liveness: SessionLiveness,
   ) {}
 
   /** The user's active sessions, most recently used first. */
@@ -89,6 +91,7 @@ export class AccountSessionsService {
         request,
       );
     });
+    this.liveness.forget(sessionId);
   }
 
   /**

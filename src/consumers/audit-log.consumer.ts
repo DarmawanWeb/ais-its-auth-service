@@ -14,7 +14,11 @@ import { Injectable } from '@nestjs/common';
 import type { Config } from '../config.js';
 import {
   capturedLabelsOf,
+  completeLabels,
   isNeverStorable,
+  type SentAuditLabels,
+  trustedLabelsOf,
+  withFallback,
   withoutCapturedLabels,
 } from '../domain/audit-labels.js';
 import {
@@ -32,13 +36,19 @@ import {
  * The central audit log (spec §7.3): durable consumer `auth-audit` on the
  * `AUDIT` stream, writing every service's `audit.recorded.v1` — this
  * service's own security events included — into the `audit_logs`
- * hypertable, with the names of its actor, organization and target: for
- * this service's own records the names captured when they were written
- * (`meta.auditLabels`, see `CAPTURED_LABELS_META_KEY`; the key is not
- * stored), for other services' records (and own records without captured
- * names) the names as they are when the record arrives
- * (`AuditLogsRepository.labelsFor`). Idempotent: the envelope id is part of
- * the primary key, so a redelivery inserts nothing.
+ * hypertable, with the names of its actor, organization and target. Names
+ * the producer captured when it wrote the record (`labels`, contracts
+ * 0.4.1) win over the names as they are when the record arrives, which may
+ * be after a rename or a deletion (relay backlog, NATS outage, consumer
+ * lag): `targetLabel` from any service for target types this service does
+ * not own, every name only from this service itself (`trustedLabelsOf`:
+ * another service cannot read its tables and must not name its users,
+ * tenants or keys). Records of auth 0.2.0 still carry their names in
+ * `meta.auditLabels` (`capturedLabelsOf`; the key is not stored). The names
+ * left over are resolved now (`AuditLogsRepository.labelsFor`, which falls
+ * back to the producer's `meta.targetLabel` / `meta.name` for foreign
+ * targets). Idempotent: the envelope id is part of the primary key, so a
+ * redelivery inserts nothing.
  *
  * Invalid payloads are terminated by the kit. Text PostgreSQL refuses
  * (U+0000, lone surrogates, absurd nesting) is made storable, so such a
@@ -53,7 +63,7 @@ import {
 export class AuditLogConsumer {
   private readonly persisted: Counter<'source' | 'outcome'>;
 
-  /** `SERVICE_NAME`: the `source` of the records whose captured names are trusted. */
+  /** `SERVICE_NAME`: the `source` of the records whose every name is trusted. */
   private readonly ownSource: string;
 
   constructor(
@@ -77,10 +87,9 @@ export class AuditLogConsumer {
   async onAuditRecorded(event: ConsumerEnvelope<'auth-audit'>): Promise<void> {
     const { data } = event;
     const source = event.source.slice(0, 40);
-    // Only this service writes names into its records (other producers
-    // cannot read its tables, and must not name its users or tenants).
-    const captured =
-      event.source === this.ownSource ? capturedLabelsOf(data.meta) : undefined;
+    const own = event.source === this.ownSource;
+    // Records of auth 0.2.0 (rolling update, outbox or stream backlog).
+    const legacy = own ? capturedLabelsOf(data.meta) : undefined;
     const entry: NewAuditLog = {
       id: event.id,
       at: new Date(data.at),
@@ -94,11 +103,11 @@ export class AuditLogConsumer {
       ip: storableNullableText(data.ip),
       userAgent: storableNullableText(data.userAgent),
       meta: storableRecord(
-        captured === undefined ? data.meta : withoutCapturedLabels(data.meta),
+        legacy === undefined ? data.meta : withoutCapturedLabels(data.meta),
       ),
     };
     const labels = storableLabels(
-      captured ?? (await this.logs.labelsFor(entry)),
+      legacy ?? (await this.resolveLabels(entry, data.labels, own)),
     );
     let inserted: boolean;
     try {
@@ -119,6 +128,23 @@ export class AuditLogConsumer {
       source,
       outcome: inserted ? 'inserted' : 'duplicate',
     });
+  }
+
+  /**
+   * The names to store: the producer's trusted `labels`
+   * ({@link trustedLabelsOf}), completed by the names as they are now
+   * (looked up only when one is missing).
+   */
+  private async resolveLabels(
+    entry: NewAuditLog,
+    sent: SentAuditLabels | undefined,
+    own: boolean,
+  ): Promise<AuditLabels> {
+    const trusted = trustedLabelsOf(sent, entry.targetType, own);
+    return (
+      completeLabels(trusted) ??
+      withFallback(trusted, await this.logs.labelsFor(entry))
+    );
   }
 }
 

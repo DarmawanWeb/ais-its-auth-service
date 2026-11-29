@@ -102,11 +102,14 @@ describe('central audit log (consumer auth-audit, GET /audit-logs)', () => {
   };
   const app = () => service.app;
 
-  /** Publishes an `audit.recorded.v1` of service `fleet` with these fields. */
-  const publishRecord = async (data: Partial<AuditRecordedV1>) => {
+  /** Publishes an `audit.recorded.v1` of service `source` (default `fleet`) with these fields. */
+  const publishRecord = async (
+    data: Partial<AuditRecordedV1>,
+    source = 'fleet',
+  ) => {
     const envelope = makeEnvelope({
       type: EVENT_TYPES.AUDIT_RECORDED,
-      source: 'fleet',
+      source,
       data: {
         actorType: 'system',
         actorId: null,
@@ -530,9 +533,99 @@ describe('central audit log (consumer auth-audit, GET /audit-logs)', () => {
       orgName: 'PT Sekejap Baru',
       targetLabel: 'PT Sekejap Baru',
     });
-    // The names travel in meta.auditLabels, which is not stored.
+    // The names travel in labels: meta shows only what the change did.
     for (const record of records)
       expect(record.meta).not.toHaveProperty('auditLabels');
+  });
+
+  it('stores the target labels other services send, in the list and the CSV export, and the names of auth 0.2.0 records', async () => {
+    const org = await service.createOrganization('research', 'PT Label Lintas');
+    const user = await service.createUser({
+      email: service.email('cross-label'),
+      name: 'Cross Label',
+      memberships: [{ orgId: org.id, role: 'viewer' }],
+    });
+    // fleet names its vessel as it was when the change happened; the
+    // actor's and organization's names are not its to say.
+    const vessel = await publishRecord({
+      actorType: 'user',
+      actorId: user.id,
+      orgId: org.id,
+      action: 'vessel.update',
+      meta: { name: 'KM Nama Lama di meta', fields: ['name'] },
+      labels: {
+        targetLabel: 'KM Sinar Bahari',
+        actorName: 'Spoofed Actor',
+        orgName: 'Spoofed Org',
+      },
+    });
+    // A label another service sends for a user of this service is ignored.
+    const spoofed = await publishRecord({
+      orgId: org.id,
+      action: 'user.export',
+      targetType: 'user',
+      targetId: user.id,
+      labels: { targetLabel: 'Spoofed User' },
+    });
+    // A record written by auth 0.2.0 (names in meta.auditLabels), still
+    // in the outbox or the stream after the upgrade.
+    const legacy = await publishRecord(
+      {
+        actorType: 'user',
+        actorId: user.id,
+        orgId: org.id,
+        action: 'organization.update',
+        targetType: 'organization',
+        targetId: org.id,
+        meta: {
+          fields: ['name'],
+          auditLabels: {
+            actorName: 'Actor 0.2.0',
+            actorEmail: 'actor-020@example.com',
+            orgName: 'PT Nama 0.2.0',
+            targetLabel: 'PT Nama 0.2.0',
+          },
+        },
+      },
+      'auth',
+    );
+    expect(
+      await stored(admin, vessel.id, `?orgId=${org.id}&action=vessel.update`),
+    ).toMatchObject({
+      source: 'fleet',
+      actorName: 'Cross Label',
+      actorEmail: user.email,
+      orgName: 'PT Label Lintas',
+      targetLabel: 'KM Sinar Bahari',
+    });
+    expect(
+      await stored(admin, spoofed.id, `?orgId=${org.id}&action=user.export`),
+    ).toMatchObject({ targetLabel: `Cross Label <${user.email}>` });
+    const old = await stored(
+      admin,
+      legacy.id,
+      `?orgId=${org.id}&action=organization.update`,
+    );
+    expect(old).toMatchObject({
+      source: 'auth',
+      actorName: 'Actor 0.2.0',
+      actorEmail: 'actor-020@example.com',
+      orgName: 'PT Nama 0.2.0',
+      targetLabel: 'PT Nama 0.2.0',
+      meta: { fields: ['name'] },
+    });
+
+    const csv = await service.app.inject({
+      method: 'GET',
+      url: `/api/v2/audit-logs.csv?orgId=${org.id}&action=vessel.update`,
+      headers: admin.headers,
+    });
+    expect(csv.statusCode).toBe(200);
+    const rows = csv.body.split('\r\n').filter((line) => line !== '');
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toContain(
+      `,Cross Label,${user.email},${org.id},PT Label Lintas,vessel.update,vessel,525005223,KM Sinar Bahari,`,
+    );
   });
 
   it('shows the current names for records stored without names (before 0.2.0)', async () => {

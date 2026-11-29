@@ -8,8 +8,11 @@ import {
   isUuid,
   META_LABEL_MAX_LENGTH,
   metaTargetLabel,
+  completeLabels,
+  isOwnTargetType,
   ownTarget,
-  withCapturedLabels,
+  trustedLabelsOf,
+  withFallback,
   withoutCapturedLabels,
 } from './audit-labels.js';
 
@@ -23,23 +26,78 @@ function databaseError(code: string): Error {
 }
 
 describe('audit record labels', () => {
-  it('carries the names captured at write time in meta and takes them out again', () => {
+  it('reads the names auth 0.2.0 captured in meta and takes them out again', () => {
     const labels: AuditLabels = {
       actorName: 'Admin',
       actorEmail: 'admin@example.com',
       orgName: 'PT Lama',
       targetLabel: null,
     };
-    const meta = withCapturedLabels({ name: 'PT Lama' }, labels);
     expect(CAPTURED_LABELS_META_KEY).toBe('auditLabels');
-    expect(meta).toEqual({ name: 'PT Lama', auditLabels: labels });
-    // A JSON round trip (outbox, NATS) keeps them.
-    const relayed = JSON.parse(JSON.stringify(meta)) as Record<string, unknown>;
+    // As a 0.2.0 record arrives after the outbox and NATS (JSON).
+    const relayed = JSON.parse(
+      JSON.stringify({ name: 'PT Lama', auditLabels: labels }),
+    ) as Record<string, unknown>;
     expect(capturedLabelsOf(relayed)).toEqual(labels);
     expect(withoutCapturedLabels(relayed)).toEqual({ name: 'PT Lama' });
-    expect(withCapturedLabels(undefined, labels)).toEqual({
-      auditLabels: labels,
+  });
+
+  it('trusts every sent name from this service, only foreign target labels from others', () => {
+    const sent = {
+      actorName: 'Spoofed Admin',
+      actorEmail: 'spoof@example.com',
+      orgName: 'Spoofed Org',
+      targetLabel: 'KM Sinar Bahari',
+    };
+    expect(trustedLabelsOf(sent, 'user', true)).toEqual(sent);
+    expect(trustedLabelsOf(sent, 'vessel', false)).toEqual({
+      targetLabel: 'KM Sinar Bahari',
     });
+    expect(trustedLabelsOf({ targetLabel: null }, 'zone', false)).toEqual({
+      targetLabel: null,
+    });
+    // Another service must not name this service's users, tenants or keys.
+    for (const type of [
+      'user',
+      'organization',
+      'api_key',
+      'membership_invitation',
+    ])
+      expect(trustedLabelsOf(sent, type, false)).toEqual({});
+    expect(trustedLabelsOf(undefined, 'vessel', false)).toEqual({});
+    expect(trustedLabelsOf({ actorName: 'X' }, 'vessel', false)).toEqual({});
+    // Members left out (or undefined) stay unsaid.
+    expect(
+      trustedLabelsOf({ orgName: null, targetLabel: undefined }, null, true),
+    ).toEqual({ orgName: null });
+    expect(isOwnTargetType('api_key')).toBe(true);
+    expect(isOwnTargetType('vessel')).toBe(false);
+    expect(isOwnTargetType(null)).toBe(false);
+  });
+
+  it('completes stated names, a stated null included, from the fallback', () => {
+    const current: AuditLabels = {
+      actorName: 'Now',
+      actorEmail: 'now@example.com',
+      orgName: 'PT Baru',
+      targetLabel: 'Current label',
+    };
+    expect(completeLabels({ targetLabel: 'x' })).toBeUndefined();
+    const all = {
+      actorName: null,
+      actorEmail: null,
+      orgName: null,
+      targetLabel: 'x',
+    };
+    expect(completeLabels(all)).toEqual(all);
+    expect(
+      withFallback({ targetLabel: 'Then', orgName: null }, current),
+    ).toEqual({
+      ...current,
+      targetLabel: 'Then',
+      orgName: null,
+    });
+    expect(withFallback({}, current)).toEqual(current);
   });
 
   it('accepts captured names only in their shape', () => {

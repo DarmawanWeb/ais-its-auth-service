@@ -19,31 +19,28 @@ const LABEL_FIELDS = [
 ] as const satisfies readonly (keyof AuditLabels)[];
 
 /**
- * Key of `meta` under which this service's own records carry the names of
- * their actor, organization and target, read when the record is written
- * (`Transactions`, in the transaction of the change it describes): the
- * `auth-audit` consumer stores these instead of reading the names when the
- * record arrives — which may be after a rename or a deletion (relay
- * backlog, NATS outage, consumer lag) — and drops the key from the stored
- * `meta`. Honoured only for records whose `source` is this service;
- * `audit.recorded.v1` has no label fields.
+ * Names a producer sent with a record (`audit.recorded.v1` `labels`,
+ * contracts 0.4.1): an absent member means the producer does not say,
+ * `null` that it has none.
+ */
+export type SentAuditLabels = {
+  readonly [Field in keyof AuditLabels]?: string | null | undefined;
+};
+
+/**
+ * Key of `meta` under which auth **0.2.0** carried the names of its own
+ * records' actor, organization and target, read when the record was
+ * written. Since 0.2.1 the names travel in `labels`; the consumer still
+ * reads this key for 0.2.0 records left in an outbox or the stream (and
+ * during a rolling update), honours it only for records whose `source` is
+ * this service, and drops it from the stored `meta`.
  */
 export const CAPTURED_LABELS_META_KEY = 'auditLabels';
 
-/** `meta` with the names captured for its record ({@link CAPTURED_LABELS_META_KEY}). */
-export function withCapturedLabels(
-  meta: Readonly<Record<string, unknown>> | undefined,
-  labels: AuditLabels,
-): Record<string, unknown> {
-  const captured: Record<string, string | null> = {};
-  for (const field of LABEL_FIELDS) captured[field] = labels[field];
-  return { ...(meta ?? {}), [CAPTURED_LABELS_META_KEY]: captured };
-}
-
 /**
- * The names captured with a record ({@link withCapturedLabels}), or
- * `undefined` when `meta` carries none or not in that shape (every field a
- * string or `null`).
+ * The names an auth 0.2.0 record carries in `meta`
+ * ({@link CAPTURED_LABELS_META_KEY}), or `undefined` when `meta` carries
+ * none or not in that shape (every field a string or `null`).
  */
 export function capturedLabelsOf(
   meta: Readonly<Record<string, unknown>>,
@@ -85,6 +82,63 @@ export const OWN_TARGET_TYPES = [
 /** A target type of {@link OWN_TARGET_TYPES}. */
 export type OwnTargetType = (typeof OWN_TARGET_TYPES)[number];
 
+/** `true` for a target type of {@link OWN_TARGET_TYPES}. */
+export function isOwnTargetType(
+  targetType: string | null,
+): targetType is OwnTargetType {
+  return OWN_TARGET_TYPES.some((own) => own === targetType);
+}
+
+/**
+ * The names of `sent` the audit log takes from a record's producer: every
+ * name when the producer is this service (`own`); from any other service
+ * only `targetLabel`, and only for target types this service does not own
+ * (another service cannot read its tables and must not name its users,
+ * organizations, keys or invitations). The actor's and organization's
+ * names of foreign records are always resolved by this service.
+ */
+export function trustedLabelsOf(
+  sent: SentAuditLabels | undefined,
+  targetType: string | null,
+  own: boolean,
+): SentAuditLabels {
+  if (sent === undefined) return {};
+  if (own) {
+    const trusted: { -readonly [Field in keyof AuditLabels]?: string | null } =
+      {};
+    for (const field of LABEL_FIELDS) {
+      const label = sent[field];
+      if (label !== undefined) trusted[field] = label;
+    }
+    return trusted;
+  }
+  return sent.targetLabel === undefined || isOwnTargetType(targetType)
+    ? {}
+    : { targetLabel: sent.targetLabel };
+}
+
+/** `labels` when it states every name (`null` included), else `undefined`. */
+export function completeLabels(
+  labels: SentAuditLabels,
+): AuditLabels | undefined {
+  return LABEL_FIELDS.every((field) => labels[field] !== undefined)
+    ? (labels as AuditLabels)
+    : undefined;
+}
+
+/** Each name `labels` states (`null` included), else the one of `fallback`. */
+export function withFallback(
+  labels: SentAuditLabels,
+  fallback: AuditLabels,
+): AuditLabels {
+  const merged: Record<string, string | null> = {};
+  for (const field of LABEL_FIELDS) {
+    const label = labels[field];
+    merged[field] = label === undefined ? fallback[field] : label;
+  }
+  return merged as unknown as AuditLabels;
+}
+
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -102,9 +156,8 @@ export function ownTarget(
   targetType: string | null,
   targetId: string | null,
 ): { readonly type: OwnTargetType; readonly id: string } | undefined {
-  const type = OWN_TARGET_TYPES.find((own) => own === targetType);
-  return type !== undefined && isUuid(targetId)
-    ? { type, id: targetId }
+  return isOwnTargetType(targetType) && isUuid(targetId)
+    ? { type: targetType, id: targetId }
     : undefined;
 }
 

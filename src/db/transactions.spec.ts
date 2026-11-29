@@ -21,11 +21,11 @@ const LABELS: AuditLabels = {
   targetLabel: 'Siti Rahma <siti@example.com>',
 };
 
-/** {@link ENTRY} as it is queued: with the names read when it was written. */
-const LABELLED: AuditEntry = {
-  ...ENTRY,
-  meta: { fields: ['name'], auditLabels: LABELS },
-};
+/**
+ * {@link ENTRY} as it is queued: with the names read when it was written in
+ * `labels` (`audit.recorded.v1` `labels`), its `meta` unchanged.
+ */
+const LABELLED: AuditEntry = { ...ENTRY, labels: LABELS };
 
 /** A pool whose one connection logs its statements, an audit service and a relay that log their calls. */
 function setup() {
@@ -142,5 +142,21 @@ describe('Transactions', () => {
       undefined,
     );
     expect(log).toEqual(['labels', 'enqueue(pool)', 'notify']);
+  });
+
+  it('keeps the names the caller gave and fills in the others', async () => {
+    const { audits, transactions } = setup();
+    await transactions.run(({ audit }) =>
+      audit({
+        ...ENTRY,
+        labels: { targetLabel: 'Siti (before the rename)', orgName: null },
+      }),
+    );
+    const queued = audits.enqueue.mock.calls[0] as unknown[];
+    expect(queued[1]).toEqual({
+      ...ENTRY,
+      labels: { ...LABELS, targetLabel: 'Siti (before the rename)' },
+    });
+    expect((queued[1] as AuditEntry).meta).not.toHaveProperty('auditLabels');
   });
 });
