@@ -12,12 +12,8 @@ import {
 } from '@darmawanweb/ais-its-contracts/auth';
 import { newId } from '@darmawanweb/ais-its-contracts/domain';
 import { ForbiddenError } from '@darmawanweb/ais-its-nest';
-import {
-  type AuditRequest,
-  AuditService,
-} from '@darmawanweb/ais-its-nest/audit';
+import type { AuditRequest } from '@darmawanweb/ais-its-nest/audit';
 import type { Principal } from '@darmawanweb/ais-its-nest/auth';
-import { type Database, InjectDb } from '@darmawanweb/ais-its-nest/db';
 import {
   type Counter,
   MetricsService,
@@ -27,7 +23,7 @@ import { Injectable } from '@nestjs/common';
 import { AuthErrors } from '../../common/errors.js';
 import { requireUser } from '../../common/principals.js';
 import type { ApiKeyRow } from '../../db/database.js';
-import type * as schema from '../../db/schema.js';
+import { Transactions } from '../../db/transactions.js';
 import {
   canManageApiKeys,
   ungrantableScopes,
@@ -79,10 +75,9 @@ export class ApiKeysService {
   private readonly introspections: Counter<'outcome'>;
 
   constructor(
-    @InjectDb() private readonly db: Database<typeof schema>,
+    private readonly transactions: Transactions,
     private readonly keys: ApiKeysRepository,
     private readonly organizations: OrganizationsRepository,
-    private readonly audit: AuditService,
     metrics: MetricsService,
   ) {
     this.introspections = metrics.counter({
@@ -114,6 +109,8 @@ export class ApiKeysService {
    *
    * @throws {ForbiddenError} `403 SCOPE_NOT_GRANTABLE` for scopes the caller
    *   may not grant (`ais:ingest` outside super admins, see `grantableScopes`).
+   * @throws {ValidationFailedError} `400 VALIDATION_FAILED` (field
+   *   `expiresAt`) for an invalid date or one that is not in the future.
    */
   async create(
     principal: Principal,
@@ -123,41 +120,50 @@ export class ApiKeysService {
     const actor = requireUser(principal);
     const refused = ungrantableScopes(actor, input.scopes);
     if (refused.length > 0) throw AuthErrors.scopeNotGrantable(refused);
-    if (
-      input.expiresAt !== undefined &&
-      input.expiresAt.getTime() <= Date.now()
-    )
-      throw AuthErrors.expiryInPast();
+    if (input.expiresAt !== undefined) {
+      // An Invalid Date compares false with everything: it would pass the
+      // future check and fail the insert with a RangeError (500).
+      if (Number.isNaN(input.expiresAt.getTime()))
+        throw AuthErrors.invalidExpiry();
+      if (input.expiresAt.getTime() <= Date.now())
+        throw AuthErrors.expiryInPast();
+    }
     const orgId = this.targetOrg(principal, input.orgId);
     if ((await this.organizations.findById(orgId)) === undefined)
       throw AuthErrors.organizationNotFound(orgId);
     const material = await generateApiKey();
-    const row = await this.keys.insert({
-      id: newId(),
-      orgId,
-      name: input.name,
-      prefix: material.prefix,
-      keyHash: material.hash,
-      scopes: [...new Set(input.scopes)],
-      createdBy: actor.id,
-      expiresAt: input.expiresAt ?? null,
-    });
-    await this.audit.record(
-      {
-        action: 'api_key.create',
-        targetType: 'api_key',
-        targetId: row.id,
-        orgId,
-        meta: {
-          name: row.name,
-          prefix: row.prefix,
-          scopes: row.scopes,
-          expiresAt: row.expiresAt?.toISOString() ?? null,
+    const row = await this.transactions.run(async ({ tx, audit }) => {
+      const inserted = await this.keys.insert(
+        {
+          id: newId(),
+          orgId,
+          name: input.name,
+          prefix: material.prefix,
+          keyHash: material.hash,
+          scopes: [...new Set(input.scopes)],
+          createdBy: actor.id,
+          expiresAt: input.expiresAt ?? null,
         },
-      },
-      actor,
-      request,
-    );
+        tx,
+      );
+      await audit(
+        {
+          action: 'api_key.create',
+          targetType: 'api_key',
+          targetId: inserted.id,
+          orgId,
+          meta: {
+            name: inserted.name,
+            prefix: inserted.prefix,
+            scopes: inserted.scopes,
+            expiresAt: inserted.expiresAt?.toISOString() ?? null,
+          },
+        },
+        actor,
+        request,
+      );
+      return inserted;
+    });
     return { row, key: material.key };
   }
 
@@ -182,7 +188,7 @@ export class ApiKeysService {
   ): Promise<CreatedApiKey> {
     const actor = requireUser(principal);
     const now = new Date();
-    const rotated = await this.db.transaction(async (tx) => {
+    return this.transactions.run(async ({ tx, audit }) => {
       const current = await this.keys.lockById(id, tx);
       if (current === undefined || !canManageApiKeys(actor, current.orgId))
         throw AuthErrors.apiKeyNotFound(id);
@@ -203,26 +209,25 @@ export class ApiKeysService {
         },
         tx,
       );
+      await audit(
+        {
+          action: 'api_key.rotate',
+          targetType: 'api_key',
+          targetId: id,
+          orgId: row.orgId,
+          meta: {
+            name: row.name,
+            prefix: row.prefix,
+            gracePeriodMin: input.gracePeriodMin,
+            previousKeyExpiresAt:
+              row.previousKeyExpiresAt?.toISOString() ?? null,
+          },
+        },
+        actor,
+        request,
+      );
       return { row, key: material.key };
     });
-    await this.audit.record(
-      {
-        action: 'api_key.rotate',
-        targetType: 'api_key',
-        targetId: id,
-        orgId: rotated.row.orgId,
-        meta: {
-          name: rotated.row.name,
-          prefix: rotated.row.prefix,
-          gracePeriodMin: input.gracePeriodMin,
-          previousKeyExpiresAt:
-            rotated.row.previousKeyExpiresAt?.toISOString() ?? null,
-        },
-      },
-      actor,
-      request,
-    );
-    return rotated;
   }
 
   /** Revokes a key (idempotent); keys of other organizations are not found. */
@@ -236,18 +241,20 @@ export class ApiKeysService {
     if (key === undefined || !canManageApiKeys(actor, key.orgId))
       throw AuthErrors.apiKeyNotFound(id);
     if (key.revokedAt !== null) return;
-    await this.keys.revoke(id);
-    await this.audit.record(
-      {
-        action: 'api_key.revoke',
-        targetType: 'api_key',
-        targetId: id,
-        orgId: key.orgId,
-        meta: { name: key.name, prefix: key.prefix },
-      },
-      actor,
-      request,
-    );
+    await this.transactions.run(async ({ tx, audit }) => {
+      await this.keys.revoke(id, tx);
+      await audit(
+        {
+          action: 'api_key.revoke',
+          targetType: 'api_key',
+          targetId: id,
+          orgId: key.orgId,
+          meta: { name: key.name, prefix: key.prefix },
+        },
+        actor,
+        request,
+      );
+    });
   }
 
   /**

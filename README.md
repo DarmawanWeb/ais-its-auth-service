@@ -35,8 +35,11 @@ The auth service is the platform's identity provider and its security record kee
   `NOTIFY` work queue (the notification service sends the e-mails).
 - **Central audit log** — the durable consumer `auth-audit` persists the `audit.recorded.v1`
   events of every service into the `audit_logs` hypertable, with the names of actor,
-  organization and target as they were when the record arrived; its own security events take the
-  same path through the kit `AuditService`. `GET /audit-logs` reads it per tenant (filters,
+  organization and target (for its own records as they were when the record was written, for
+  other services' records as they were when it arrived). Its own security events take the
+  same path: each is written to the transactional outbox in the transaction of the change it
+  describes (kit `AuditService.enqueue`) and published by the kit's `OutboxRelay`, so a NATS outage
+  delays them instead of losing them. `GET /audit-logs` reads it per tenant (filters,
   action facet `GET /audit-logs/actions`, CSV export `GET /audit-logs.csv`).
 - **Bootstrap** — the platform organization `AIS Maritime Intelligence` and a super admin on an
   empty database; `pnpm seed:demo` for demo data.
@@ -58,12 +61,14 @@ flowchart LR
     ctl["controllers<br/>(global default-deny guard,<br/>local key resolver)"] --> svc["services<br/>(rules from src/domain)"] --> repo["drizzle repositories"]
     keys["SigningKeyStore<br/>(Ed25519, AES-256-GCM sealed)"]
     consumer["AuditLogConsumer<br/>(durable auth-audit)"]
+    relay["OutboxRelay<br/>(kit, per-key, every replica)"]
   end
-  repo --> pg[("PostgreSQL schema auth<br/>+ audit_logs hypertable")]
+  repo --> pg[("PostgreSQL schema auth<br/>+ audit_logs hypertable, outbox")]
   keys --> pg
   svc --> valkey[("Valkey<br/>throttles, used MFA codes")]
   svc -->|"notify.email.requested.v1"| notify[["NOTIFY (work queue)"]]
-  svc -->|"audit.recorded.v1 → audit.v1.auth"| audit[["AUDIT"]]
+  pg -->|"outbox rows (committed with the change)"| relay
+  relay -->|"audit.recorded.v1 → audit.v1.auth"| audit[["AUDIT"]]
   services -->|"audit.v1.<service>"| audit
   audit --> consumer --> pg
   notify --> notification["notification service<br/>(consumer notification-email)"]
@@ -74,7 +79,15 @@ Layers: `controller → service → repository` per feature in `src/modules/<fea
 policy) are pure functions in `src/domain/` with unit tests. Tenancy is enforced in the services
 on data loaded from the database (`src/domain/access-rules.ts`), never on organization ids sent by
 the client. Multi-write operations (rotation, reset, member changes, organization deletion) run in
-one transaction; the last-admin rule is checked under row locks.
+one transaction; the last-admin rule is checked under row locks. Every audited change runs in
+`Transactions.run` ([`src/db/transactions.ts`](src/db/transactions.ts): the kit's
+`withTransaction` with drizzle on the transaction's connection, so the repositories run unchanged)
+and queues its `audit.recorded.v1` record in the same transaction; a rolled-back change leaves no
+record. Four records report the outcome of an e-mail request or of the key store's own
+transaction (`membership.invite`, `membership.invite.resend`, `auth.password.reset_request`,
+`auth.signing_key.rotate`) and are queued right after it (`Transactions.record`: durable, not
+atomic). Only `auth.login.failed` stays best effort (`AuditService.record`): a failed attempt
+changes nothing, and an outbox row per attempt would turn credential stuffing into write load.
 
 The service verifies its own access tokens with its local signing keys: `AuthModule.forRoot({
 keyResolver })` gets `SigningKeyStore.keyResolver` (no HTTP call to itself), and `apiKeys: false`
@@ -82,14 +95,16 @@ keyResolver })` gets `SigningKeyStore.keyResolver` (no HTTP call to itself), and
 
 Startup follows the kit's lifecycle rule: connect, migrate, ensure the `NOTIFY` and `AUDIT` streams
 (`onModuleInit`) → generate the first signing key when none is active, bootstrap an empty database,
-start the `auth-audit` consumer and the jobs (`onApplicationBootstrap`) → the port opens. On
-`SIGTERM` readiness turns `503`, the consumer and background e-mail requests drain, NATS drains,
-the pool closes.
+start the `auth-audit` consumer, the outbox relay and the jobs (`onApplicationBootstrap`) → the port
+opens. On `SIGTERM` readiness turns `503`, the relay finishes its pass, the consumer and background
+e-mail requests drain, NATS drains, the pool closes; queued records wait in the outbox for the next
+replica.
 
 | Path                            | What                                                                                                                                                                                                                  |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/main.ts` / `src/server.ts` | tracing, then `bootstrapService()` with cookies                                                                                                                                                                       |
-| `src/app.module.ts`             | database, NATS (`NOTIFY`, `AUDIT`), Valkey, kit auth with the local key resolver, features                                                                                                                            |
+| `src/app.module.ts`             | database, NATS (`NOTIFY`, `AUDIT`), Valkey, kit auth with the local key resolver, the audit outbox, features                                                                                                          |
+| `src/db/`                       | drizzle schema, row types, `Transactions` (audited transactions) and `TransactionsModule` (kit `OutboxRelay`)                                                                                                         |
 | `src/config.ts`                 | zod environment schema (base variables + auth variables)                                                                                                                                                              |
 | `src/domain/`                   | pure rules: password policy/hashing, refresh rotation, access rules (incl. grantable scopes), TOTP, secret box, key life cycle, API key material and life cycle, origin policy, identity, audit labels, storable text |
 | `src/modules/authentication/`   | login, MFA verify, refresh, logout, sessions, switch-org, MFA enrollment, `verify`                                                                                                                                    |
@@ -100,7 +115,7 @@ the pool closes.
 | `src/modules/api-keys/`         | API keys and internal introspection                                                                                                                                                                                   |
 | `src/modules/audit-logs/`       | `GET /audit-logs`, `/audit-logs/actions`, the CSV export; `src/consumers/audit-log.consumer.ts` writes the log                                                                                                        |
 | `src/modules/bootstrap/`        | first-boot bootstrap, demo seeder, hourly housekeeping                                                                                                                                                                |
-| `migrations/`                   | forward-only SQL (`0001_init.sql` … `0004_api_key_expiry_rotation.sql`)                                                                                                                                               |
+| `migrations/`                   | forward-only SQL (`0001_init.sql` … `0005_audit_outbox.sql`)                                                                                                                                                          |
 | `test/`                         | integration tests against TimescaleDB, NATS and Valkey containers                                                                                                                                                     |
 
 ## Data model
@@ -110,8 +125,10 @@ Schema `auth`, owned by `auth_svc`; [`migrations/0001_init.sql`](migrations/0001
 [`0003_audit_log_labels.sql`](migrations/0003_audit_log_labels.sql) and
 [`0004_api_key_expiry_rotation.sql`](migrations/0004_api_key_expiry_rotation.sql) are mirrored by
 [`src/db/schema.ts`](src/db/schema.ts) (0003 and 0004 only add nullable columns and a `CHECK`;
-neither rewrites a table or decompresses an `audit_logs` chunk). Ids are UUID v7 generated by the
-application.
+neither rewrites a table or decompresses an `audit_logs` chunk).
+[`0005_audit_outbox.sql`](migrations/0005_audit_outbox.sql) creates the kit's `outbox` table
+(`outboxTableSql()` of kit 0.3.0, read and written by the kit only, so not in `schema.ts`). Ids are
+UUID v7 generated by the application.
 
 ```mermaid
 erDiagram
@@ -127,18 +144,19 @@ erDiagram
   users |o--o{ api_keys : created
 ```
 
-| Table                    | Columns (essentials)                                                                                                                                                                                                                                                             | Constraints and indexes                                                                                                       |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `organizations`          | `id`, `name`, `slug`, `kind`, `created_at`, `updated_at`                                                                                                                                                                                                                         | `slug` unique (DNS label pattern), `kind` ∈ shipping_company/authority/platform/research                                      |
-| `users`                  | `id`, `email`, `name`, `password_hash` (PHC argon2id), `status`, `mfa_enabled`, `mfa_secret_enc`, `last_login_at`, `is_platform_admin`, timestamps                                                                                                                               | unique index on `lower(email)`; active ⇒ password; MFA enabled ⇒ secret                                                       |
-| `memberships`            | `user_id`, `org_id`, `role`, `created_at`                                                                                                                                                                                                                                        | PK `(user_id, org_id)`, role ∈ org_admin/fleet_manager/authority/viewer, index `(org_id, role)`                               |
-| `sessions`               | `id` (= refresh token family), `user_id`, `org_id` (active org), `created_at`, `last_used_at`, `revoked_at`, `ip` (`inet`), `user_agent`                                                                                                                                         | partial indexes on active sessions per user and per org                                                                       |
-| `refresh_tokens`         | `id`, `session_id`, `token_hash` (SHA-256 hex), `expires_at`, `used_at`, `created_at`                                                                                                                                                                                            | `token_hash` unique, cascade with the session                                                                                 |
-| `password_reset_tokens`  | `id`, `user_id`, `token_hash`, `purpose` (`reset` \| `invite`; only `reset` is issued, see invitations), `expires_at`, `used_at`                                                                                                                                                 | `token_hash` unique, partial index of open tokens                                                                             |
-| `membership_invitations` | `id`, `org_id`, `user_id`, `role`, `name` (typed by the inviter), `invited_by`, `token_hash` (SHA-256 hex), `expires_at`, timestamps                                                                                                                                             | `token_hash` unique, one invitation per `(org_id, user_id)`; the membership is written on acceptance                          |
-| `api_keys`               | `id`, `org_id`, `name`, `prefix` (`sk_<id>`), `key_hash` (SHA-256 hex), `scopes text[]`, `created_by`, `last_used_at`, `revoked_at`, `created_at`, `expires_at`, `rotated_at`, `previous_key_hash` + `previous_key_expires_at` (replaced secret and the end of its grace period) | `prefix` unique, scopes ⊆ `ais:ingest`/`telemetry:ingest`/`ais:read`, previous hash and its end set together                  |
-| `signing_keys`           | `kid` (RFC 7638 thumbprint), `algorithm` (`EdDSA`), `public_jwk jsonb`, `private_key_enc` (`v1.<iv>.<tag>.<ciphertext>`), `status`, `created_at`, `retired_at`                                                                                                                   | at most one `active` key (partial unique index), public JWK without `d`                                                       |
-| `audit_logs`             | `id` (envelope id), `at`, `source`, `actor_type`, `actor_id`, `org_id`, `action`, `target_type`, `target_id`, `ip`, `user_agent`, `meta jsonb`, `recorded_at`, `actor_name`, `actor_email`, `org_name`, `target_label` (captured when stored; `NULL` for rows of 0.1.0)          | **hypertable** on `at` (7-day chunks), PK `(at, id)`, compressed after **7 days** (`segmentby org_id`), retention **2 years** |
+| Table                    | Columns (essentials)                                                                                                                                                                                                                                                             | Constraints and indexes                                                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `organizations`          | `id`, `name`, `slug`, `kind`, `created_at`, `updated_at`                                                                                                                                                                                                                         | `slug` unique (DNS label pattern), `kind` ∈ shipping_company/authority/platform/research                                                  |
+| `users`                  | `id`, `email`, `name`, `password_hash` (PHC argon2id), `status`, `mfa_enabled`, `mfa_secret_enc`, `last_login_at`, `is_platform_admin`, timestamps                                                                                                                               | unique index on `lower(email)`; active ⇒ password; MFA enabled ⇒ secret                                                                   |
+| `memberships`            | `user_id`, `org_id`, `role`, `created_at`                                                                                                                                                                                                                                        | PK `(user_id, org_id)`, role ∈ org_admin/fleet_manager/authority/viewer, index `(org_id, role)`                                           |
+| `sessions`               | `id` (= refresh token family), `user_id`, `org_id` (active org), `created_at`, `last_used_at`, `revoked_at`, `ip` (`inet`), `user_agent`                                                                                                                                         | partial indexes on active sessions per user and per org                                                                                   |
+| `refresh_tokens`         | `id`, `session_id`, `token_hash` (SHA-256 hex), `expires_at`, `used_at`, `created_at`                                                                                                                                                                                            | `token_hash` unique, cascade with the session                                                                                             |
+| `password_reset_tokens`  | `id`, `user_id`, `token_hash`, `purpose` (`reset` \| `invite`; only `reset` is issued, see invitations), `expires_at`, `used_at`                                                                                                                                                 | `token_hash` unique, partial index of open tokens                                                                                         |
+| `membership_invitations` | `id`, `org_id`, `user_id`, `role`, `name` (typed by the inviter), `invited_by`, `token_hash` (SHA-256 hex), `expires_at`, timestamps                                                                                                                                             | `token_hash` unique, one invitation per `(org_id, user_id)`; the membership is written on acceptance                                      |
+| `api_keys`               | `id`, `org_id`, `name`, `prefix` (`sk_<id>`), `key_hash` (SHA-256 hex), `scopes text[]`, `created_by`, `last_used_at`, `revoked_at`, `created_at`, `expires_at`, `rotated_at`, `previous_key_hash` + `previous_key_expires_at` (replaced secret and the end of its grace period) | `prefix` unique, scopes ⊆ `ais:ingest`/`telemetry:ingest`/`ais:read`, previous hash and its end set together                              |
+| `signing_keys`           | `kid` (RFC 7638 thumbprint), `algorithm` (`EdDSA`), `public_jwk jsonb`, `private_key_enc` (`v1.<iv>.<tag>.<ciphertext>`), `status`, `created_at`, `retired_at`                                                                                                                   | at most one `active` key (partial unique index), public JWK without `d`                                                                   |
+| `audit_logs`             | `id` (envelope id), `at`, `source`, `actor_type`, `actor_id`, `org_id`, `action`, `target_type`, `target_id`, `ip`, `user_agent`, `meta jsonb`, `recorded_at`, `actor_name`, `actor_email`, `org_name`, `target_label` (captured when written/stored; `NULL` for 0.1.0 rows)     | **hypertable** on `at` (7-day chunks), PK `(at, id)`, compressed after **7 days** (`segmentby org_id`), retention **2 years**             |
+| `outbox`                 | `id` (= envelope id, `Nats-Msg-Id`), `seq`, `type` (`audit.recorded.v1`), `entity_key` (`NULL`: unordered), `data jsonb`, `created_at`, `attempts`, `next_attempt_at`, `last_error` (sanitized), `published_at`, `failed_at`                                                     | the kit's per-key outbox (`0005`); published rows are deleted after **1 hour**, rows that can never be published are parked (`failed_at`) |
 
 Valkey (prefix `auth:`): rate limiter windows `ratelimit:<limiter>:<key>` (e-mail keys are
 SHA-256-truncated, never in clear) and single-use markers `mfa:used:<userId>:<step>`,
@@ -155,50 +173,50 @@ validated per segment: a malformed `:id` answers `400 VALIDATION_FAILED` with th
 `field` (kit `@UuidParam()`). The refresh cookie is the declared security scheme `refreshCookie`
 (`apiKey` in the cookie `aisits_rt`) of refresh and logout.
 
-| Method   | Path                                                                                                       | Permission                                                 | What                                                                                                                                                                                             |
-| -------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `POST`   | `/api/v2/auth/login`                                                                                       | public, throttled                                          | `{ accessToken, expiresIn, user, memberships, activeOrgId }` + cookie, or `{ mfaRequired: true, mfaToken }`                                                                                      |
-| `POST`   | `/api/v2/auth/mfa/verify`                                                                                  | public, throttled                                          | `{ mfaToken, code }` → login response + cookie                                                                                                                                                   |
-| `POST`   | `/api/v2/auth/refresh`                                                                                     | public, `aisits_rt` cookie (`refreshCookie`), Origin check | `{ accessToken, expiresIn }` + rotated cookie                                                                                                                                                    |
-| `POST`   | `/api/v2/auth/logout`                                                                                      | public, cookie, Origin check                               | `204`, revokes the session, clears the cookie                                                                                                                                                    |
-| `POST`   | `/api/v2/auth/switch-org`                                                                                  | signed-in user (member, or super_admin)                    | `{ orgId }` → `{ accessToken, expiresIn, activeOrgId }`                                                                                                                                          |
-| `POST`   | `/api/v2/auth/password/forgot`                                                                             | public, throttled                                          | `{ email, locale? }` → always `202`; e-mails a reset link (30 min)                                                                                                                               |
-| `POST`   | `/api/v2/auth/password/reset`                                                                              | public, throttled per IP (failures)                        | `{ token, password }` → `204`; also accepts invitations (writes the membership); revokes every session                                                                                           |
-| `POST`   | `/api/v2/auth/password/change`                                                                             | signed-in user                                             | `{ currentPassword, newPassword }` → `204`; revokes the other sessions                                                                                                                           |
-| `POST`   | `/api/v2/auth/mfa/setup`                                                                                   | signed-in user                                             | `{ secret, otpauthUrl }` (pending until enabled)                                                                                                                                                 |
-| `POST`   | `/api/v2/auth/mfa/enable` / `.../mfa/disable`                                                              | signed-in user                                             | `{ code }` → `204`                                                                                                                                                                               |
-| `GET`    | `/api/v2/auth/sessions`                                                                                    | signed-in user                                             | own active sessions (`current` flag)                                                                                                                                                             |
-| `DELETE` | `/api/v2/auth/sessions/:id`                                                                                | signed-in user                                             | revoke one own session                                                                                                                                                                           |
-| `POST`   | `/api/v2/auth/keys/rotate`                                                                                 | `super_admin`                                              | `{ kid, previousKid, createdAt }`                                                                                                                                                                |
-| `GET`    | `/api/v2/auth/verify`                                                                                      | public route, validates the bearer token                   | `200` with `X-User-Id`, `X-Org-Id`, `X-Roles` (Traefik `forwardAuth`), else `401`                                                                                                                |
-| `GET`    | `/api/v2/auth/methodology`                                                                                 | signed-in user                                             | catalog methods implemented here (none, see below)                                                                                                                                               |
-| `GET`    | `/.well-known/jwks.json`                                                                                   | public                                                     | active + retiring public keys (`Cache-Control: max-age=60`)                                                                                                                                      |
-| `GET`    | `/api/v2/me`                                                                                               | signed-in user                                             | profile, memberships, active org, roles, permissions                                                                                                                                             |
-| `PATCH`  | `/api/v2/me`                                                                                               | signed-in user                                             | `{ name }`                                                                                                                                                                                       |
-| `GET`    | `/api/v2/organizations?search&kind`                                                                        | `org:manage`                                               | all organizations, each with `memberCount` and `apiKeyCount` (keys that work now)                                                                                                                |
-| `GET`    | `/api/v2/organizations/stats?search`                                                                       | `org:manage`                                               | `{ total, byKind: { shipping_company, authority, platform, research } }` over every page                                                                                                         |
-| `POST`   | `/api/v2/organizations`                                                                                    | `org:manage`                                               | `{ name, slug?, kind }` (slug derived from the name when omitted)                                                                                                                                |
-| `GET`    | `/api/v2/organizations/:id`                                                                                | `org:manage`, or a member of the organization              | others get `404`                                                                                                                                                                                 |
-| `PATCH`  | `/api/v2/organizations/:id`                                                                                | `org:manage`                                               | `{ name?, slug?, kind? }`; the platform org keeps its kind, no kind change may strand roles of members or pending invitations (`409`)                                                            |
-| `DELETE` | `/api/v2/organizations/:id`                                                                                | `org:manage`                                               | deletes memberships and API keys, revokes sessions; platform org protected                                                                                                                       |
-| `GET`    | `/api/v2/organizations/:id/members`                                                                        | `user:manage` (own active org; super_admin any)            | members with their role and status                                                                                                                                                               |
-| `POST`   | `/api/v2/organizations/:id/members`                                                                        | `user:manage`                                              | `{ email, name, role, locale? }` → `201` invitation (same answer for new and existing addresses); unknown e-mails become `invited` accounts; the address joins when it accepts the e-mailed link |
-| `GET`    | `/api/v2/organizations/:id/invitations`                                                                    | `user:manage`                                              | pending (and expired) invitations, newest first — only what the admin typed, plus `invitedByName`                                                                                                |
-| `POST`   | `/api/v2/organizations/:id/invitations/:invitationId/resend`                                               | `user:manage`                                              | `{ locale? }` (optional body) → `200` `SentInvitationDto`: a new link replaces the old one, role and name stay; 3 per invitation and hour (`429`)                                                |
-| `DELETE` | `/api/v2/organizations/:id/invitations/:invitationId`                                                      | `user:manage`                                              | withdraw an invitation (`204`; its link stops working)                                                                                                                                           |
-| `PATCH`  | `/api/v2/organizations/:id/members/:userId`                                                                | `user:manage`                                              | `{ role }`; the last `org_admin` cannot be demoted                                                                                                                                               |
-| `DELETE` | `/api/v2/organizations/:id/members/:userId`                                                                | `user:manage`                                              | not the last `org_admin`; revokes the member's sessions in that org                                                                                                                              |
-| `GET`    | `/api/v2/users?search&status&ids&orgId`                                                                    | `org:manage`                                               | user directory with memberships; `ids=a,b,c` (≤ 100) batch lookup, `orgId` = members of an organization                                                                                          |
-| `PATCH`  | `/api/v2/users/:id`                                                                                        | `org:manage`                                               | `{ status: active \| disabled }`; disabling revokes every session                                                                                                                                |
-| `GET`    | `/api/v2/api-keys?orgId&includeRevoked`                                                                    | `api_key:manage` (own active org; super_admin any)         | keys without secrets                                                                                                                                                                             |
-| `POST`   | `/api/v2/api-keys`                                                                                         | `api_key:manage`; `ais:ingest` only `super_admin`          | `{ name, scopes, orgId?, expiresAt? }` → `{ apiKey: { …, key } }` (key shown once); `403 SCOPE_NOT_GRANTABLE`; `expiresAt` must lie in the future                                                |
-| `POST`   | `/api/v2/api-keys/:id/rotate`                                                                              | `api_key:manage`, scopes the caller may grant              | `{ gracePeriodMin? }` (optional body, default 1440, 0..10080) → `200 { apiKey: { …, key } }`: same id and prefix, new secret; `409 API_KEY_INACTIVE` for revoked/expired keys                    |
-| `DELETE` | `/api/v2/api-keys/:id`                                                                                     | `api_key:manage`                                           | revoke (`404` for keys of other organizations)                                                                                                                                                   |
-| `GET`    | `/api/v2/audit-logs?actorId&actorEmail&action&actionPrefix&targetType&targetId&orgId&from&to&cursor&limit` | `audit:read` (own active org; super_admin all)             | newest first, default range 30 days; records carry `actorName`, `actorEmail`, `orgName`, `targetLabel`                                                                                           |
-| `GET`    | `/api/v2/audit-logs/actions?actionPrefix&orgId&from&to`                                                    | `audit:read` (same scope)                                  | `{ data: [{ action, count, lastAt }] }`: distinct actions of the range (default 30 days, ≤ 366 days), by action, ≤ 500                                                                           |
-| `GET`    | `/api/v2/audit-logs.csv?…` (the filters of `/audit-logs`)                                                  | `audit:read` (same scope)                                  | streamed RFC 4180 export, newest first, `Content-Disposition: attachment; filename="audit-logs-<orgId\|all>-<from>_<to>.csv"`                                                                    |
-| `POST`   | `/internal/api-keys/introspect`                                                                            | `X-Internal-Token` (not routed by the gateway)             | `{ key }` → `{ active: true, keyId, orgId, scopes, name }` \| `{ active: false }`                                                                                                                |
-| `GET`    | `/health/live`, `/health/ready`, `/metrics`                                                                | public, not routed by the gateway                          | liveness, readiness (database, NATS, Valkey), Prometheus                                                                                                                                         |
+| Method   | Path                                                                                                       | Permission                                                                   | What                                                                                                                                                                                             |
+| -------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST`   | `/api/v2/auth/login`                                                                                       | public, throttled                                                            | `{ accessToken, expiresIn, user, memberships, activeOrgId }` + cookie, or `{ mfaRequired: true, mfaToken }`                                                                                      |
+| `POST`   | `/api/v2/auth/mfa/verify`                                                                                  | public, throttled                                                            | `{ mfaToken, code }` → login response + cookie                                                                                                                                                   |
+| `POST`   | `/api/v2/auth/refresh`                                                                                     | public, `aisits_rt` cookie (`refreshCookie`), Origin check                   | `{ accessToken, expiresIn }` + rotated cookie                                                                                                                                                    |
+| `POST`   | `/api/v2/auth/logout`                                                                                      | public, cookie, Origin check                                                 | `204`, revokes the session, clears the cookie                                                                                                                                                    |
+| `POST`   | `/api/v2/auth/switch-org`                                                                                  | signed-in user (member, or super_admin)                                      | `{ orgId }` → `{ accessToken, expiresIn, activeOrgId }`                                                                                                                                          |
+| `POST`   | `/api/v2/auth/password/forgot`                                                                             | public, throttled                                                            | `{ email, locale? }` → always `202`; e-mails a reset link (30 min)                                                                                                                               |
+| `POST`   | `/api/v2/auth/password/reset`                                                                              | public, throttled per IP (failures)                                          | `{ token, password }` → `204`; also accepts invitations (writes the membership); revokes every session                                                                                           |
+| `POST`   | `/api/v2/auth/password/change`                                                                             | signed-in user                                                               | `{ currentPassword, newPassword }` → `204`; revokes the other sessions                                                                                                                           |
+| `POST`   | `/api/v2/auth/mfa/setup`                                                                                   | signed-in user                                                               | `{ secret, otpauthUrl }` (pending until enabled)                                                                                                                                                 |
+| `POST`   | `/api/v2/auth/mfa/enable` / `.../mfa/disable`                                                              | signed-in user                                                               | `{ code }` → `204`                                                                                                                                                                               |
+| `GET`    | `/api/v2/auth/sessions`                                                                                    | signed-in user                                                               | own active sessions (`current` flag)                                                                                                                                                             |
+| `DELETE` | `/api/v2/auth/sessions/:id`                                                                                | signed-in user                                                               | revoke one own session                                                                                                                                                                           |
+| `POST`   | `/api/v2/auth/keys/rotate`                                                                                 | `super_admin` (kit `@RequirePlatformAdmin()`: `403 PLATFORM_ADMIN_REQUIRED`) | `{ kid, previousKid, createdAt }`                                                                                                                                                                |
+| `GET`    | `/api/v2/auth/verify`                                                                                      | public route, validates the bearer token and that its session is active      | `200` with `X-User-Id`, `X-Org-Id`, `X-Roles` (Traefik `forwardAuth`), else `401` (also for the token of an ended session)                                                                       |
+| `GET`    | `/api/v2/auth/methodology`                                                                                 | signed-in user                                                               | catalog methods implemented here (none, see below)                                                                                                                                               |
+| `GET`    | `/.well-known/jwks.json`                                                                                   | public                                                                       | active + retiring public keys (`Cache-Control: max-age=60`)                                                                                                                                      |
+| `GET`    | `/api/v2/me`                                                                                               | signed-in user                                                               | profile, memberships, active org, roles, permissions                                                                                                                                             |
+| `PATCH`  | `/api/v2/me`                                                                                               | signed-in user                                                               | `{ name }`                                                                                                                                                                                       |
+| `GET`    | `/api/v2/organizations?search&kind`                                                                        | `org:manage`                                                                 | all organizations, each with `memberCount` and `apiKeyCount` (keys that work now)                                                                                                                |
+| `GET`    | `/api/v2/organizations/stats?search`                                                                       | `org:manage`                                                                 | `{ total, byKind: { shipping_company, authority, platform, research } }` over every page                                                                                                         |
+| `POST`   | `/api/v2/organizations`                                                                                    | `org:manage`                                                                 | `{ name, slug?, kind }` (slug derived from the name when omitted)                                                                                                                                |
+| `GET`    | `/api/v2/organizations/:id`                                                                                | `org:manage`, or a member of the organization                                | others get `404`                                                                                                                                                                                 |
+| `PATCH`  | `/api/v2/organizations/:id`                                                                                | `org:manage`                                                                 | `{ name?, slug?, kind? }`; the platform org keeps its kind, no kind change may strand roles of members or pending invitations (`409`)                                                            |
+| `DELETE` | `/api/v2/organizations/:id`                                                                                | `org:manage`                                                                 | deletes memberships and API keys, revokes sessions; platform org protected                                                                                                                       |
+| `GET`    | `/api/v2/organizations/:id/members`                                                                        | `user:manage` (own active org; super_admin any)                              | members with their role and status                                                                                                                                                               |
+| `POST`   | `/api/v2/organizations/:id/members`                                                                        | `user:manage`                                                                | `{ email, name, role, locale? }` → `201` invitation (same answer for new and existing addresses); unknown e-mails get `invited` accounts; joins on acceptance; 4 e-mails/address/hour (`429`)    |
+| `GET`    | `/api/v2/organizations/:id/invitations`                                                                    | `user:manage`                                                                | pending (and expired) invitations, newest first — only what the admin typed, plus `invitedByName`                                                                                                |
+| `POST`   | `/api/v2/organizations/:id/invitations/:invitationId/resend`                                               | `user:manage`                                                                | `{ locale? }` (optional body) → `200` `SentInvitationDto`: a new link replaces the old one, role and name stay; same e-mail budget as `…/members` (`429`)                                        |
+| `DELETE` | `/api/v2/organizations/:id/invitations/:invitationId`                                                      | `user:manage`                                                                | withdraw an invitation (`204`; its link stops working)                                                                                                                                           |
+| `PATCH`  | `/api/v2/organizations/:id/members/:userId`                                                                | `user:manage`                                                                | `{ role }`; the last `org_admin` cannot be demoted                                                                                                                                               |
+| `DELETE` | `/api/v2/organizations/:id/members/:userId`                                                                | `user:manage`                                                                | not the last `org_admin`; revokes the member's sessions in that org                                                                                                                              |
+| `GET`    | `/api/v2/users?search&status&ids&orgId`                                                                    | `org:manage`                                                                 | user directory with memberships; `ids=a,b,c` (≤ 100) batch lookup, `orgId` = members of an organization                                                                                          |
+| `PATCH`  | `/api/v2/users/:id`                                                                                        | `org:manage`                                                                 | `{ status: active \| disabled }`; disabling revokes every session                                                                                                                                |
+| `GET`    | `/api/v2/api-keys?orgId&includeRevoked`                                                                    | `api_key:manage` (own active org; super_admin any)                           | keys without secrets                                                                                                                                                                             |
+| `POST`   | `/api/v2/api-keys`                                                                                         | `api_key:manage`; `ais:ingest` only `super_admin`                            | `{ name, scopes, orgId?, expiresAt? }` → `{ apiKey: { …, key } }` (key shown once); `403 SCOPE_NOT_GRANTABLE`; `expiresAt`: UTC `…Z`, in the future                                              |
+| `POST`   | `/api/v2/api-keys/:id/rotate`                                                                              | `api_key:manage`, scopes the caller may grant                                | `{ gracePeriodMin? }` (optional body; integer 0..10080, default 1440, `null` → `400`) → `200 { apiKey: { …, key } }`: same id and prefix, new secret; `409 API_KEY_INACTIVE` for revoked/expired |
+| `DELETE` | `/api/v2/api-keys/:id`                                                                                     | `api_key:manage`                                                             | revoke (`404` for keys of other organizations)                                                                                                                                                   |
+| `GET`    | `/api/v2/audit-logs?actorId&actorEmail&action&actionPrefix&targetType&targetId&orgId&from&to&cursor&limit` | `audit:read` (own active org; super_admin all)                               | newest first, default range 30 days; records carry `actorName`, `actorEmail`, `orgName`, `targetLabel`                                                                                           |
+| `GET`    | `/api/v2/audit-logs/actions?actionPrefix&orgId&from&to`                                                    | `audit:read` (same scope)                                                    | `{ data: [{ action, count, lastAt }] }`: distinct actions of the range (default 30 days, ≤ 366 days), by action, ≤ 500                                                                           |
+| `GET`    | `/api/v2/audit-logs.csv?…` (the filters of `/audit-logs`)                                                  | `audit:read` (same scope)                                                    | streamed RFC 4180 export, newest first, `Content-Disposition: attachment; filename="audit-logs-<orgId\|all>-<from>_<to>.csv"`                                                                    |
+| `POST`   | `/internal/api-keys/introspect`                                                                            | `X-Internal-Token` (not routed by the gateway)                               | `{ key }` → `{ active: true, keyId, orgId, scopes, name }` \| `{ active: false }`                                                                                                                |
+| `GET`    | `/health/live`, `/health/ready`, `/metrics`                                                                | public, not routed by the gateway                                            | liveness, readiness (database, NATS, Valkey), Prometheus                                                                                                                                         |
 
 **Rules** (spec §8, §13.1):
 
@@ -209,7 +227,10 @@ validated per segment: a malformed `:id` answers `400 VALIDATION_FAILED` with th
   per e-mail**, **20 / 15 min per IP** (also counts MFA codes), 5 failed MFA codes / 15 min per
   account, 5 wrong current passwords / 15 min per account, 10 forgot-password requests / 15 min per
   IP (`429`), 3 reset e-mails / hour per address (silently skipped), 10 failed resets or invitation
-  acceptances (bad links, disabled accounts) / 15 min per IP, 3 resends / hour per invitation.
+  acceptances (bad links, disabled accounts) / 15 min per IP, 4 invitation e-mails / hour per
+  address and organization (the invitation and 3 more — resends, invitations of the pending
+  address again, a new invitation after a withdrawal; counted only once the invitation is found in
+  the organization, so ids of other tenants' invitations cannot use up their budget).
   Exhausted limits answer `429 RATE_LIMITED` with `Retry-After`. The client IP is `request.ip`
   (from `TRUSTED_PROXIES`) normalized by the kit's `clientIp` (`clientInfo` in
   [`principals.ts`](src/common/principals.ts), the rule audit records get too): ports, brackets and
@@ -255,23 +276,38 @@ typ="access", iat, exp`; roles are recomputed from the memberships at every refr
   key could fake positions that raise other tenants' alerts and feed their CII. `org_admin`s grant
   `telemetry:ingest` (checked against the key's organization by the telemetry service) and
   `ais:read`. Introspection updates `last_used_at` at most once per minute. A key with `expiresAt`
-  is inactive from then on (`status: expired`). **Rotation** gives a key a new secret and keeps
-  its id and prefix (telemetry binds devices to the key id), so a device only swaps the secret; the
-  replaced secret keeps working for `gracePeriodMin` minutes (default 24 h, at most 7 days, 0 = at
-  once) and rotating again during a grace period ends the older secret at once (one replaced
+  is inactive from then on (`status: expired`); `expiresAt` is an ISO-8601 UTC timestamp with
+  seconds and `Z` (`2027-01-01T00:00:00Z`, contracts `isIsoDateTime`, like the kit's `from` / `to`)
+  in the future — week or ordinal dates, the basic format, signed years, offsets, times without a
+  zone and `null` answer `400 VALIDATION_FAILED` (`field: expiresAt`). **Rotation** gives a key a
+  new secret and keeps its id and prefix (telemetry binds devices to the key id), so a device only
+  swaps the secret; the replaced secret keeps working for `gracePeriodMin` minutes (an integer,
+  default 24 h, at most 7 days, 0 = at once; `null` answers `400` instead of replacing the
+  default) and rotating again during a grace period ends the older secret at once (one replaced
   secret at most). Rotating needs the right to create the key: an `org_admin` cannot rotate an
   `ais:ingest` key (`403 SCOPE_NOT_GRANTABLE`), revoked or expired keys answer
   `409 API_KEY_INACTIVE`. Other services cache an active introspection for 60 s, so a revocation,
   an expiry or the end of a grace period takes up to that long to reach them. Hashes come from
   contracts `hashApiKey` (SHA-256 hex, the definition every verifier shares).
-- Audit records: the consumer stores the names of the actor (user name and e-mail, or the API
+- Audit records: each record stores the names of the actor (user name and e-mail, or the API
   key's name; `null` for `system`), of the organization and a target label (this service's
   targets from its tables: users `Name <e-mail>`, organizations, API keys `Name (sk_<id>)`,
-  invitations by address; other services' targets from the producer's `meta.targetLabel`, else
-  `meta.name`) as they are when the record arrives, so renames and deletions do not change
-  history. Rows of 0.1.0 have no stored names: the API shows the current names of their actor and
-  organization (no target label). `actorEmail` filters on the same value, case-insensitively;
-  `actionPrefix` matches literally (`_` and `%` are no wildcards). The CSV export prefixes cells
+  invitations by address). Names a producer captured when it wrote the record travel in
+  `audit.recorded.v1` `labels` (contracts 0.4.1) and win over the names as they are when the record
+  arrives: from other services only `labels.targetLabel`, and only for target types this service
+  does not own (a service cannot name auth's users, organizations, keys or invitations, nor an
+  actor or organization); from this service every name. This service's own records carry all four
+  names read when they are written, in the transaction of the change they describe
+  (`Transactions`; deletions are recorded before the row goes), so renames, deletions and a relay
+  or consumer backlog (NATS outage, lag) do not change them. Names a record does not state are
+  resolved when it arrives (a rename or deletion before that shows the new name or none); a
+  foreign target without `labels.targetLabel` falls back to the producer's `meta.targetLabel`, else
+  `meta.name`. Records written by auth 0.2.0 carry their names in `meta.auditLabels` instead, which
+  the consumer still stores as the names and drops from `meta`. Rows of 0.1.0 have no stored
+  names: the API shows the
+  current names of their actor and organization (no target label). `actorEmail` filters on the
+  same value, case-insensitively; `actionPrefix` matches literally (`_` and `%` are no
+  wildcards). The CSV export prefixes cells
   that start with `=`, `+`, `-`, `@`, tab or CR with an apostrophe (OWASP CSV injection), sends
   `Cache-Control: no-store`, reads keyset batches of 1 000 rows as the client consumes them and
   aborts the connection when a batch fails mid-transfer (a cut file never looks complete).
@@ -293,7 +329,7 @@ typ="access", iat, exp`; roles are recomputed from the memberships at every refr
 | Direction | Stream (role)                  | Subject           | Type                        | Consumer / notes                                                                                                                                                                    |
 | --------- | ------------------------------ | ----------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | produces  | `NOTIFY` (work queue, ensured) | `notify.email.v1` | `notify.email.requested.v1` | consumed by `notification-email`; templates `password_reset`, `account_invite`; links carry the token in the URL fragment                                                           |
-| produces  | `AUDIT` (ensured)              | `audit.v1.auth`   | `audit.recorded.v1`         | own security events through the kit `AuditService` (best effort)                                                                                                                    |
+| produces  | `AUDIT` (ensured)              | `audit.v1.auth`   | `audit.recorded.v1`         | own security events through the transactional outbox (kit `AuditService.enqueue`, relayed by `OutboxRelay`); `auth.login.failed` best effort                                        |
 | consumes  | `AUDIT`                        | `audit.v1.>`      | `audit.recorded.v1`         | durable **`auth-audit`** → `audit_logs` with captured names (idempotent: `ON CONFLICT (at, id) DO NOTHING`, concurrency 4); never-storable records → `dlq.AUDIT.auth-audit` at once |
 
 Audited actions of this service: `auth.login.succeeded`, `auth.login.failed`, `auth.logout`,
@@ -311,7 +347,9 @@ records (with their names) into `audit_logs` in the seed transaction — the CLI
 E-mail payloads, tokens and password hashes are never logged: the kit sanitizes database errors in
 logs, problem details and DLQ headers (the driver's primary message, the SQLSTATE and the SQL text,
 never the bound values or the `DETAIL` line); code that logs such an error itself logs
-`{ err: sanitizeError(e) }`.
+`{ err: sanitizeError(e) }` — the CLIs too: a failure of `pnpm rotate:key-secret` or
+`pnpm seed:demo` is logged sanitized and exits with `1` (`src/common/cli.ts`), so a failed
+re-seal never prints the new sealed MFA secret, nor a failed seed the argon2id hash it bound.
 
 The audit consumer keeps every valid event it can: characters PostgreSQL refuses (U+0000 in `text`
 and `jsonb`, lone UTF-16 surrogates in `jsonb`) are replaced with U+FFFD and `meta` nested deeper
@@ -400,9 +438,17 @@ open http://localhost:3001/docs                                  # Swagger UI
   fallback, API key generation/parsing/hashing (contracts `hashApiKey`), secret matching during a
   rotation's grace period and the key life cycle, TOTP (RFC 6238 vectors), origin policy, cookie
   attributes and which refresh failures clear the cookie, the client IP case table of
-  `clientInfo`, storable audit text, audit labels and the never-storable SQLSTATE classes, the
-  audit consumer (labels, duplicates, dead-lettering, transient retries), the CSV export (quoting,
-  formula neutralization, file name), the kit's sanitization of failed `users` writes (no
+  `clientInfo`, storable audit text, audit labels (which sent `labels` are trusted from which
+  source, stated `null`s, the 0.2.0 `meta.auditLabels` shape) and the never-storable SQLSTATE
+  classes, the audit consumer (`labels` of other services for their own targets only, every name
+  of own records, 0.2.0 records, duplicates, dead-lettering, transient retries), the session
+  liveness check (cache time and size, forgotten sessions, database failures logged without bound
+  values) and its interceptor, the methodology list (the 13 `security` methods of the catalog), the CSV export (quoting,
+  formula neutralization, file name), audited transactions (`Transactions`: records on the
+  transaction's connection with the names read in the transaction, the relay woken only after a
+  commit that queued some, nothing queued after a rollback), the CLI failure log (no sealed MFA
+  secret, argon2id hash or other bound value in message or stack, exit code 1), the rotation
+  grace period bounds, the kit's sanitization of failed `users` writes (no
   password hash), signing key life cycle, key material (RFC 8037 thumbprint vector), token service
   (claims, JWKS verification, rotation, MFA challenges), the demo seed guard, configuration.
 - **Integration** (`test/*.int.test.ts`): the real `AppModule` against `timescale/timescaledb-ha:pg17`,
@@ -410,25 +456,34 @@ open http://localhost:3001/docs                                  # Swagger UI
   [`test/support/global-setup.ts`](test/support/global-setup.ts); each file starts from emptied
   tables. Covered: health/migrations/hypertable policies, bootstrap, JWKS verification with `jose`,
   rotation and post-grace retirement, forwardAuth headers, login cookie flags, refresh rotation and
-  reuse detection, transient refresh failures keeping the cookie, logout, sessions, switch-org,
+  reuse detection (the stolen family's access token refused by `/me` and `/auth/verify`), transient
+  refresh failures keeping the cookie, logout (its access token refused), sessions, switch-org,
   sign-in with a malformed `X-Forwarded-For`, throttling (per e-mail and per IP), disabled
   accounts, MFA with real TOTP codes, forgot/reset (asserting the `NOTIFY` event, single use, no
   hashing for bad links, per-IP throttle, a reset racing a disable held by a second connection),
   password change, invitations (identical answers for new and existing addresses, nothing attached
   or revealed before acceptance, withdrawal), members and last-admin protection, API keys via
-  `/internal` with `X-Internal-Token` (`ais:ingest` refused to `org_admin`s), API key expiry and
-  rotation (both secrets during the grace period, bodiless and zero-grace rotations, scope and
-  state checks, housekeeping), invitation resends (new link, old one dead, `invitedByName`,
-  throttle), organization counts and per-kind stats, the directory's `ids`/`orgId` filters,
+  `/internal` with `X-Internal-Token` (`ais:ingest` refused to `org_admin`s), API key expiry
+  (`expiresAt` formats Date cannot read or would misread answer `400`) and rotation (both secrets
+  during the grace period, bodiless and zero-grace rotations, `gracePeriodMin: null` refused with
+  the old secret still working, scope and state checks, housekeeping), invitation resends (new
+  link, old one dead, `invitedByName`, throttle) and the invitation e-mail budget (ids of another
+  organization's invitations, invitations of a pending address again, withdraw and invite),
+  organization counts and per-kind stats, the directory's `ids`/`orgId` filters,
   `PATCH { name: null }` and malformed path ids (`400` with `field`), the audit consumer
   (idempotent on redelivery, NUL characters, captured names of users, API keys, organizations and
-  targets, the fallback for rows without names, a never-storable record dead-lettered at its first
+  targets, names of the write time across a rename, a withdrawal and a deletion before the
+  records are stored, the `labels.targetLabel` of another service in the list and the CSV export, a
+  foreign label for a user of this service ignored, a record of auth 0.2.0 with its
+  `meta.auditLabels`, the fallback for rows without names, a never-storable record dead-lettered at its first
   delivery), filters by action prefix and actor e-mail, the action facet, the streamed CSV export
   over several batches (headers, CORS exposure, tenancy), the audited demo seed, `GET /audit-logs`
   tenancy, `KEY_ENCRYPTION_SECRET` rotation, database error hygiene (a failed password write
   answers `500` and logs no argon2id hash; a duplicate e-mail held by a second connection answers
-  `409 INVITATION_CONFLICT` and logs no address), and an OpenAPI document whose security names are
-  all declared (`refreshCookie`) with the page maximum.
+  `409 INVITATION_CONFLICT` and logs no address), the audit outbox (with the relay stopped, as
+  during a NATS outage, a change's record waits in `outbox` and reaches `audit_logs` once relayed;
+  a failed transaction leaves no record; failed sign-ins write no outbox row), and an OpenAPI
+  document whose security names are all declared (`refreshCookie`) with the page maximum.
 
 ```bash
 pnpm test
@@ -438,7 +493,7 @@ TESTCONTAINERS_RYUK_DISABLED=true pnpm test:int          # TEST_LOG_LEVEL=debug 
 ## Operations
 
 - **Image** `ghcr.io/darmawanweb/ais-its-auth-service` (multi-stage `node:24-alpine`, non-root,
-  production dependencies only, `HEALTHCHECK` on `/health/live`; IMAGE_SIZE_PLACEHOLDER).
+  production dependencies only, `HEALTHCHECK` on `/health/live`; about 460 MB uncompressed, 182 MB of it `node_modules`).
   [`.pnpmfile.cjs`](.pnpmfile.cjs) (the template's) keeps optional peers that pnpm would otherwise
   link to dev dependencies out of the production install: `typescript` (`@nestjs/swagger`) and
   `@grpc/grpc-js` / `@grpc/proto-loader` (`@nestjs/terminus`, satisfied in the dev tree by
@@ -460,7 +515,14 @@ TESTCONTAINERS_RYUK_DISABLED=true pnpm test:int          # TEST_LOG_LEVEL=debug 
   `aisits_auth_logins_total{outcome}`, `aisits_auth_token_refreshes_total{outcome}` (watch
   `reuse_detected`), `aisits_auth_emails_requested_total{template,outcome}`,
   `aisits_auth_api_key_introspections_total{outcome}`,
-  `aisits_auth_audit_logs_persisted_total{source,outcome}`, `aisits_audit_failures_total`.
+  `aisits_auth_audit_logs_persisted_total{source,outcome}`,
+  `aisits_auth_session_checks_total{outcome}` (session lookups of verified access tokens: `active`,
+  `ended` — tokens refused because their session ended —, `error` — accepted unchecked while the
+  database failed), `aisits_audit_failures_total` (only
+  `auth.login.failed` can fail this way now) and the kit's outbox metrics
+  `aisits_outbox_relayed_total{type,outcome}`, `aisits_outbox_pending`,
+  `aisits_outbox_oldest_pending_seconds`, `aisits_outbox_retrying_rows`,
+  `aisits_outbox_failed_rows`.
 - **Key rotation**: `POST /api/v2/auth/keys/rotate` as a super admin; other services pick up the
   new key on their next JWKS refresh or at the first unknown `kid`; the old key leaves the JWKS
   ~16 minutes later.
@@ -498,23 +560,43 @@ TESTCONTAINERS_RYUK_DISABLED=true pnpm test:int          # TEST_LOG_LEVEL=debug 
   - _`429 RATE_LIMITED` on login_: wait for `Retry-After`; an operator can clear a window with
     `DEL auth:ratelimit:login-email:<key>` / `auth:ratelimit:login-ip:<ip>`. Behind a proxy, set
     `TRUSTED_PROXIES` or every user shares the proxy's IP budget.
+  - _`429 RATE_LIMITED` when inviting or resending an invitation_: the address got 4 invitation
+    e-mails of this organization within the hour (`POST …/members` and `…/resend` share the
+    budget); the last link keeps working. Wait for `Retry-After`, or clear the window with
+    `DEL auth:ratelimit:invitation-email:<orgId>:<key>` (`<key>`: the first 32 hex digits of the
+    SHA-256 of the lowercased address).
   - _Refresh answers `403 ORIGIN_NOT_ALLOWED`_: add the web origin to `CORS_ORIGINS`.
   - _Cookie not stored in development_: `COOKIE_SECURE=true` over plain HTTP; set it to `false`.
   - _No reset/invite e-mails_: check `aisits_auth_emails_requested_total{outcome="failed"}` and
     the `notification-email` consumer of the notification service (the `NOTIFY` stream keeps
     requests 7 days). E-mail requests are published after the write commits and not retried (no
-    outbox): a user repeats forgot-password, an admin invites the address again
-    (`invitationSent: false` in the answer tells them to).
+    outbox, on purpose: they carry the raw link token, which the database never stores): a user
+    repeats forgot-password, an admin resends the invitation (`invitationSent: false` in the answer
+    and in the audit record tells them to).
+  - _This service's audit records arrive late_: they wait in `auth.outbox` while NATS is
+    unreachable (`aisits_outbox_pending`, `aisits_outbox_oldest_pending_seconds` grow) and are
+    published when it returns, by any replica. A row that can never be published is parked
+    (`aisits_outbox_failed_rows`;
+    `SELECT id, data->>'action', last_error FROM auth.outbox WHERE failed_at IS NOT NULL`).
   - _Audit records missing_: check the consumer lag of `auth-audit` and `dlq.AUDIT.auth-audit`
     in the `DLQ` stream. Records the database can never store (header
     `Ais-Its-Dlq-Error-Name: DeadLetterError`, `Ais-Its-Dlq-Error: Audit record <id> (<action>)
 can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once; records that
     failed `maxDeliver` times on transient errors carry the last error and can be republished once
     the cause is fixed.
+- **Upgrading from 0.2.0** (rolling updates are fine; no migration): 0.2.1 sends the names of its
+  records in `audit.recorded.v1` `labels` (contracts 0.4.1) instead of `meta.auditLabels`, and
+  still reads `meta.auditLabels` from 0.2.0 records left in the outbox or the stream. While both
+  versions run, a 0.2.0 consumer replica ignores `labels` (it strips unknown members) and stores
+  such a record with the names as they are when it arrives; a 0.2.0 replica also accepts the access
+  tokens of ended sessions until they expire.
 - **Upgrading from 0.1.0** (rolling updates are fine): migrations `0003` and `0004` only add
-  nullable columns and a `CHECK`, so 0.1.0 replicas keep working on the upgraded schema. While both
-  versions run, a 0.1.0 replica stores audit records without names (the API then shows the current
-  names), does not enforce `expiresAt` or the grace period of a rotation (a rotated key's replaced
+  nullable columns and a `CHECK`, and `0005` creates the `outbox` table, so 0.1.0 replicas keep
+  working on the upgraded schema (they ignore the outbox and publish their own records best effort;
+  0.2.0 replicas relay the queued ones). While both versions run, a 0.1.0 replica stores audit
+  records without names (the API then shows the current names; records of 0.2.0 replicas keep
+  their captured names there), does not enforce `expiresAt` or
+  the grace period of a rotation (a rotated key's replaced
   secret stops working at once there; an expired key still passes), and answers the new routes
   (`/audit-logs/actions`, `/audit-logs.csv`, `/organizations/stats`, `…/invitations/:id/resend`,
   `/api-keys/:id/rotate`) with `404`, and malformed path ids with a bare `400`. Finish the rollout
@@ -522,6 +604,21 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
 
 ## Spec notes and deviations
 
+- **Ended sessions end their access tokens here (0.2.1)** — spec §8.2 verifies access tokens
+  statelessly, so a token outlived its session for the rest of its `ACCESS_TOKEN_TTL` (15 min):
+  after logout, `DELETE /auth/sessions/:id`, refresh token reuse (the family revoked because a token
+  was stolen), a disabled account, a removed member or a deleted organization. This service now
+  checks the token's session (`sid`) against its `sessions` table on its own routes (a global
+  interceptor after the kit's guard) and in `GET /auth/verify` (the gateway's `forwardAuth` for
+  `/tiles` and `/api/v1`): the token of an ended session answers `401 UNAUTHORIZED`
+  (`WWW-Authenticate: Bearer error="invalid_token"`). Sessions found active are remembered for 5 s
+  per replica (a map pan's tile burst costs one lookup), so an ending reaches another replica within
+  that time; the replica that ends a session by logout, `DELETE /auth/sessions/:id` or reuse
+  detection forgets it at once. A database failure keeps the stateless answer (logged, counted in
+  `auth_session_checks_total{outcome="error"}`). **The other services still verify statelessly:**
+  there the token of an ended session keeps working until it expires (at most `ACCESS_TOKEN_TTL`),
+  and only the refresh fails. An opt-in check in the kit (or a shared revocation list) would close
+  that window platform-wide; spec §8.3 should name it.
 - **Who grants `ais:ingest`** — spec §8.1/§8.4 list the scope but do not say who may grant it.
   The ingestor accepts any key holding it, whatever the key's organization, and the AIS feed is
   shared by every tenant (§8.5), so this service reserves it to super admins
@@ -541,12 +638,16 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
   table this service owns) instead of publishing them through `AUDIT`: the CLI runs without NATS
   and the records commit with the seeded data.
 - **Audit log additions (0.2.0)** — `audit_logs` stores four columns beyond the `audit.recorded.v1`
-  fields (`actor_name`, `actor_email`, `org_name`, `target_label`), filled by the consumer from this
-  service's tables when a record arrives. `audit.recorded.v1` has no label field, so other services'
-  targets are named only through the producer's `meta.targetLabel` (or `meta.name`, which most
-  producers already send); a `targetLabel` field in the contracts would be the clean fix. New read
+  fields (`actor_name`, `actor_email`, `org_name`, `target_label`), filled by the consumer from the
+  record's `labels` (contracts 0.4.1, trusted as described under _Operations_) and from this
+  service's tables when a record arrives; producers that do not send `labels` yet are named through
+  their `meta.targetLabel` (or `meta.name`). New read
   routes beyond §13.1: `GET /audit-logs/actions`, `GET /audit-logs.csv`, the `actorEmail` and
   `actionPrefix` filters.
+- **Audit outbox (0.2.0)** — the kit's `outbox` table (migration `0005`) is not in the §13.1 table
+  list. Spec §7.3 has every service publish `audit.recorded.v1`; this service still does, but
+  through the transactional outbox (its records commit with the change they describe), and only
+  `auth.login.failed` stays best effort.
 - **API key additions (0.2.0)** — `api_keys` gains `expires_at`, `rotated_at`,
   `previous_key_hash` and `previous_key_expires_at` (not in §13.1), `POST /api-keys` accepts
   `expiresAt`, and `POST /api-keys/:id/rotate` replaces the secret in place.
@@ -560,7 +661,7 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
     report a number unrelated to traffic. A real count needs the consuming services to report
     usage (a new event or metric in the contracts). `lastUsedAt` (minute resolution) stays.
   - `GET /users?ids=` for `audit:read` holders: the audit records now carry the names of their
-    actor, organization and target (captured when stored, scoped by the record's tenancy), which
+    actor, organization and target (captured when written or stored, scoped by the record's tenancy), which
     is what the audit page needed. Opening the platform directory to org admins, even "limited to
     actors in their scope", would let them look up accounts of other tenants (e.g. a super admin
     or a former member) beyond what their own records show. The `ids` batch lookup is available
@@ -585,37 +686,38 @@ entirely (spec §15.6 "authentication everywhere"):
 
 ## Methodology & references
 
-The auth service implements **no method of the methodology catalog**
+The auth service implements the **13 `security` methods** of the methodology catalog
 ([`docs/references/methods.json`](../../docs/references/methods.json), described in
-[`docs/METHODOLOGY.md`](../../docs/METHODOLOGY.md)): contracts 0.4.0 added the `security` domain to
-the catalog, but no `security.*` method is catalogued yet, so `GET /api/v2/auth/methodology`
-lists no method and no source carries a `@method` tag (tags follow once the methodology owner
-catalogues the ids proposed below). The security rules and thresholds of this service are
-traceable to their standards instead (TSDoc `@see` on each domain function):
+[`docs/METHODOLOGY.md` §21](../../docs/METHODOLOGY.md#security.password_hashing)), listed by
+`GET /api/v2/auth/methodology` ([`implemented-methods.ts`](src/modules/methodology/implemented-methods.ts)):
+twelve implemented here, each tagged `@method <id>` in the TSDoc of its implementing symbol
+(`pnpm references:verify` in the contracts repository checks the tags against the catalog), and
+`security.api_key_hashing`, the SHA-256 of API keys that the contracts package implements
+(`hashApiKey`) and auth applies when it issues and rotates keys. The TSDoc of each symbol also
+cites its standards (`@see`).
 
-| Rule (file)                                                                                                                            | Value                                                             | Sources                                                                                                                                                                                                                                                                 |
-| -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Password hashing ([`password-hashing.ts`](src/domain/password-hashing.ts))                                                             | argon2id m = 19 456 KiB, t = 2, p = 1, 16-byte salt, 32-byte hash | [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id), [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106)                                                                                     |
-| Password policy ([`password-policy.ts`](src/domain/password-policy.ts))                                                                | ≥ 10 code points, a letter and a digit, ≤ 128                     | spec §13.1, [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html)                                                                                                                                                                                           |
-| Login throttling ([`auth-throttle.service.ts`](src/modules/throttling/auth-throttle.service.ts))                                       | 5 / 15 min per e-mail, 20 / 15 min per IP                         | spec §13.1, [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks)                                                                                                        |
-| Refresh rotation and reuse detection ([`refresh-rotation.ts`](src/domain/refresh-rotation.ts))                                         | revoke the family on reuse                                        | spec §8.3, [RFC 9700 §4.14.2](https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2)                                                                                                                                                                             |
-| Refresh cookie ([`refresh-cookie.ts`](src/domain/refresh-cookie.ts)), Origin check ([`origin-policy.ts`](src/domain/origin-policy.ts)) | HttpOnly, Secure, SameSite=Strict, Path=/api/v2/auth              | spec §8.3, [RFC 6265bis](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html), [OWASP CSRF Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#verifying-origin-with-standard-headers) |
-| Secret encryption ([`secret-box.ts`](src/domain/secret-box.ts))                                                                        | AES-256-GCM, 96-bit IV, HKDF-SHA256 per purpose                   | [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf), [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)                                                                                                                    |
-| Signing keys ([`key-material.ts`](src/modules/keys/key-material.ts), [`signing-key-rules.ts`](src/domain/signing-key-rules.ts))        | Ed25519, kid = JWK thumbprint, grace = TTL + 60 s                 | spec §8.2, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037), [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638), [RFC 7517 §5](https://www.rfc-editor.org/rfc/rfc7517#section-5)                                                                                      |
-| TOTP ([`totp.ts`](src/domain/totp.ts))                                                                                                 | SHA-1, 6 digits, 30 s, ±1 step, 160-bit secret                    | [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238), [RFC 4226 §4](https://www.rfc-editor.org/rfc/rfc4226#section-4), [Key URI format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format)                                                               |
-| API keys ([`api-key-material.ts`](src/domain/api-key-material.ts))                                                                     | `sk_<10>_<32>` base62, SHA-256 at rest (contracts `hashApiKey`)   | spec §8.1                                                                                                                                                                                                                                                               |
-| CSV export ([`audit-log-csv.ts`](src/modules/audit-logs/audit-log-csv.ts))                                                             | RFC 4180; `'` before cells starting with `= + - @` TAB CR         | [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection)                                                                                                                                        |
+| Method                                                                                       | Rule (file, symbol)                                                                                                | Value                                                             | Sources                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`security.password_hashing`](../../docs/METHODOLOGY.md#security.password_hashing)           | Password hashing ([`password-hashing.ts`](src/domain/password-hashing.ts) `ARGON2_PARAMETERS`)                     | argon2id m = 19 456 KiB, t = 2, p = 1, 16-byte salt, 32-byte hash | [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id), [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106)                       |
+| [`security.password_policy`](../../docs/METHODOLOGY.md#security.password_policy)             | Password policy ([`password-policy.ts`](src/domain/password-policy.ts) `checkPasswordPolicy`)                      | ≥ 10 code points, a letter and a digit, ≤ 128                     | spec §13.1, [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html)                                                                                                                             |
+| [`security.login_throttle`](../../docs/METHODOLOGY.md#security.login_throttle)               | Login throttling ([`auth-throttle.service.ts`](src/modules/throttling/auth-throttle.service.ts) `THROTTLE_LIMITS`) | 5 / 15 min per e-mail, 20 / 15 min per IP                         | spec §13.1, [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#protect-against-automated-attacks)                                          |
+| [`security.refresh_rotation`](../../docs/METHODOLOGY.md#security.refresh_rotation)           | Refresh rotation and reuse detection ([`refresh-rotation.ts`](src/domain/refresh-rotation.ts) `decideRefresh`)     | revoke the family on reuse                                        | spec §8.3, [RFC 9700 §4.14.2](https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2)                                                                                                               |
+| [`security.secret_encryption`](../../docs/METHODOLOGY.md#security.secret_encryption)         | Secret encryption ([`secret-box.ts`](src/domain/secret-box.ts) `sealSecret`)                                       | AES-256-GCM, 96-bit IV, HKDF-SHA256 per purpose                   | [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf), [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)                                                      |
+| [`security.signing_key_lifecycle`](../../docs/METHODOLOGY.md#security.signing_key_lifecycle) | Signing keys ([`signing-key-rules.ts`](src/domain/signing-key-rules.ts) `retirementGraceSeconds`)                  | Ed25519, kid = JWK thumbprint, grace = TTL + 60 s                 | spec §8.2, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037), [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638), [RFC 7517 §5](https://www.rfc-editor.org/rfc/rfc7517#section-5)                        |
+| [`security.totp`](../../docs/METHODOLOGY.md#security.totp)                                   | TOTP ([`totp.ts`](src/domain/totp.ts) `verifyTotp`)                                                                | SHA-1, 6 digits, 30 s, ±1 step, 160-bit secret                    | [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238), [RFC 4226 §4](https://www.rfc-editor.org/rfc/rfc4226#section-4), [Key URI format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format) |
+| [`security.api_key_scope_grant`](../../docs/METHODOLOGY.md#security.api_key_scope_grant)     | API key scopes ([`access-rules.ts`](src/domain/access-rules.ts) `grantableScopes`)                                 | `ais:ingest` for super admins only                                | spec §8.1, §8.5                                                                                                                                                                                           |
+| [`security.invitation_consent`](../../docs/METHODOLOGY.md#security.invitation_consent)       | Invitation consent ([`members.service.ts`](src/modules/organizations/members.service.ts) `MembersService.invite`)  | memberships only by accepted invitation                           | spec §8.4                                                                                                                                                                                                 |
+| [`security.client_ip`](../../docs/METHODOLOGY.md#security.client_ip)                         | Client address ([`principals.ts`](src/common/principals.ts) `clientInfo`)                                          | the kit's `clientIp` (IPv4-mapped and zone ids stripped)          | spec §8.5                                                                                                                                                                                                 |
+| [`security.api_key_rotation`](../../docs/METHODOLOGY.md#security.api_key_rotation)           | API key rotation ([`api-key-lifecycle.ts`](src/domain/api-key-lifecycle.ts) `rotationGraceEnd`)                    | grace period of a replaced secret                                 | spec §8.1                                                                                                                                                                                                 |
+| [`security.csv_injection`](../../docs/METHODOLOGY.md#security.csv_injection)                 | CSV export ([`audit-log-csv.ts`](src/modules/audit-logs/audit-log-csv.ts) `csvCell`)                               | RFC 4180; `'` before cells starting with `= + - @` TAB CR         | [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection)                                                                          |
+| [`security.api_key_hashing`](../../docs/METHODOLOGY.md#security.api_key_hashing)             | API key hash (contracts `hashApiKey`, applied in [`api-key-material.ts`](src/domain/api-key-material.ts))          | `sk_<10>_<32>` base62, SHA-256 at rest                            | spec §8.1, [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)                                                                                                                                 |
 
-Proposed catalog ids, should the platform add a `security` domain to the catalog:
-`security.password_hashing`, `security.password_policy`, `security.login_throttle`,
-`security.refresh_rotation`, `security.secret_encryption`, `security.signing_key_lifecycle`,
-`security.totp`, `security.api_key_scope_grant` (`ais:ingest` for super admins only,
-[`access-rules.ts`](src/domain/access-rules.ts)), `security.invitation_consent` (memberships only
-by accepted invitation), `security.client_ip` (the kit's `clientIp`, applied by `clientInfo` in
-[`principals.ts`](src/common/principals.ts)), `security.api_key_rotation` (grace period of a
-replaced secret, [`api-key-lifecycle.ts`](src/domain/api-key-lifecycle.ts)) and
-`security.csv_injection` (formula neutralization of exports,
-[`audit-log-csv.ts`](src/modules/audit-logs/audit-log-csv.ts)).
+Not a catalog method, but traceable the same way: the refresh cookie
+([`refresh-cookie.ts`](src/domain/refresh-cookie.ts): HttpOnly, Secure, SameSite=Strict,
+Path=/api/v2/auth) and the Origin check ([`origin-policy.ts`](src/domain/origin-policy.ts)), after
+spec §8.3, [RFC 6265bis](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html)
+and the
+[OWASP CSRF Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#verifying-origin-with-standard-headers).
 
 ## Contributing
 

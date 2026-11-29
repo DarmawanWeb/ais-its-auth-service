@@ -13,6 +13,7 @@ import { Injectable } from '@nestjs/common';
 import { AuthErrors } from '../../common/errors.js';
 import { type ClientInfo, clientInfo } from '../../common/principals.js';
 import type { UserRow } from '../../db/database.js';
+import { Transactions } from '../../db/transactions.js';
 import { accessRoles } from '../../domain/access-rules.js';
 import { normalizeEmail } from '../../domain/identity.js';
 import {
@@ -70,6 +71,7 @@ export class AuthenticationService {
     private readonly tokens: TokenService,
     private readonly mfa: MfaService,
     private readonly audit: AuditService,
+    private readonly transactions: Transactions,
     @InjectRedis() private readonly redis: Redis,
     metrics: MetricsService,
   ) {
@@ -178,28 +180,40 @@ export class AuthenticationService {
     const memberships = await this.memberships.listOfUser(user.id);
     const first = memberships[0];
     const activeOrgId = first?.organization.id ?? null;
-    const opened = await this.sessions.open(user, activeOrgId, client);
-    await this.users.recordLogin(user.id);
+    // The session, the sign-in time and the audit record commit together.
+    const opened = await this.transactions.run(async ({ tx, audit }) => {
+      const session = await this.sessions.open(user, activeOrgId, client, tx);
+      await this.users.recordLogin(user.id, tx);
+      await audit(
+        {
+          action: 'auth.login.succeeded',
+          targetType: 'session',
+          targetId: session.session.id,
+          orgId: activeOrgId,
+          meta: { mfa },
+        },
+        actorOf(
+          user,
+          session.session,
+          accessRoles(first?.membership.role ?? null, user.isPlatformAdmin),
+        ),
+        request,
+      );
+      return session;
+    });
     this.logins.inc({ outcome: 'success' });
-    await this.audit.record(
-      {
-        action: 'auth.login.succeeded',
-        targetType: 'session',
-        targetId: opened.session.id,
-        orgId: activeOrgId,
-        meta: { mfa },
-      },
-      actorOf(
-        user,
-        opened.session,
-        accessRoles(first?.membership.role ?? null, user.isPlatformAdmin),
-      ),
-      request,
-    );
     return { kind: 'signed_in', user, memberships, activeOrgId, opened };
   }
 
-  /** Counts and audits a failed attempt (throttled attempts are only counted), then rethrows. */
+  /**
+   * Counts and audits a failed attempt (throttled attempts are only counted),
+   * then rethrows. The only best-effort record of the service
+   * (`AuditService.record`, not the outbox): a failed attempt changes
+   * nothing to commit with, and writing a row per attempt would turn a
+   * credential-stuffing run into database write load; during a NATS outage
+   * such records are dropped and counted (`aisits_audit_failures_total`),
+   * while `aisits_auth_logins_total{outcome}` still counts every attempt.
+   */
   private async observeFailure<T>(
     email: string,
     stage: 'password' | 'mfa',
@@ -218,6 +232,7 @@ export class AuthenticationService {
             action: 'auth.login.failed',
             orgId: null,
             meta: { email, stage, reason },
+            labels: FAILED_LOGIN_LABELS,
           },
           undefined,
           request,
@@ -227,6 +242,19 @@ export class AuthenticationService {
     }
   }
 }
+
+/**
+ * Names of a failed sign-in record (`audit.recorded.v1` `labels`): it has
+ * no actor, organization or target to name (the address tried is in
+ * `meta.email`), and saying so spares the audit consumer a lookup per
+ * attempt during a credential-stuffing run.
+ */
+const FAILED_LOGIN_LABELS = {
+  actorName: null,
+  actorEmail: null,
+  orgName: null,
+  targetLabel: null,
+} as const;
 
 function challengeUsed(): DomainError {
   return new DomainError('INVALID_TOKEN', {

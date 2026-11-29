@@ -6,24 +6,75 @@ All notable changes to `ais-its-auth-service` are documented in this file. The f
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-11-23
+## [0.2.1] - 2026-11-29
+
+Patch release: `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
+UPGRADING 0.3.0 -> 0.3.1), the `security` methods of the methodology catalog, and access tokens
+that end with their session on this service's routes and at the gateway. No migration; 0.2.0 and
+0.2.1 replicas can run side by side (see _Upgrading from 0.2.0_ in the README).
+
+### Added
+
+- `GET /api/v2/auth/methodology` lists the 13 `security` methods of the catalog
+  (`IMPLEMENTED_METHOD_IDS`): the 12 implemented here, each tagged `@method <id>` in the TSDoc of
+  its symbol (`ARGON2_PARAMETERS`, `checkPasswordPolicy`, `THROTTLE_LIMITS`, `decideRefresh`,
+  `sealSecret`, `retirementGraceSeconds`, `verifyTotp`, `grantableScopes`, `MembersService.invite`,
+  `clientInfo`, `rotationGraceEnd`, `csvCell`; `pnpm references:verify` in the contracts
+  repository reports no problem), and `security.api_key_hashing` (contracts `hashApiKey`, applied
+  here). The README _Methodology & references_ table links each to `docs/METHODOLOGY.md`.
+- `aisits_auth_session_checks_total{outcome}` (`active`, `ended`, `error`).
+
+### Changed
+
+- Dependencies: contracts `^0.4.1`, kit `^0.3.1` (the lockfile moves both; one copy of contracts).
+- Audit labels travel in `audit.recorded.v1` `labels` (contracts 0.4.1). Producer: `Transactions`
+  passes the names read in the change's transaction as `entry.labels` (names the caller gives
+  win) instead of `meta.auditLabels`; `withCapturedLabels` is gone; a failed sign-in states that
+  it has no names to look up. Consumer: `labels.targetLabel` of other services is stored for
+  target types this service does not own (users, organizations, API keys and invitations are
+  always named from its tables), every name only from this service itself (`trustedLabelsOf`); a
+  stated `null` is kept, missing names are resolved as before (`labelsFor`, with the producer's
+  `meta.targetLabel` / `meta.name` as fallback for foreign targets). Records of auth 0.2.0 with
+  `meta.auditLabels` are still read and the key is still dropped from the stored `meta`.
+- `openapi.json` regenerated: `POST /auth/keys/rotate` (`@RequirePlatformAdmin()`, no API keys)
+  says that API keys get `401 INVALID_API_KEY`.
+
+### Fixed
+
+- An access token outlived its session for the rest of its 15 minutes: after logout,
+  `DELETE /auth/sessions/:id`, refresh token reuse detection (the stolen family revoked), a disabled
+  account, a removed member or a deleted organization, it still opened this service's routes
+  (`GET /me`, password, MFA, members, API keys) and passed the gateway's `forwardAuth`
+  (`GET /auth/verify`, i.e. `/tiles` and `/api/v1`). Both now check the token's session in the
+  `sessions` table (`SessionLiveness`; a global interceptor after the kit's guard, and
+  `ForwardAuthService`) and answer `401` (`invalid_token`) for an ended one. Sessions found active
+  are remembered for 5 s per replica; the replica that ends a session by logout, `DELETE
+/auth/sessions/:id` or reuse detection forgets it at once; a database failure keeps the
+  stateless answer (logged without bound values, counted). The other services still verify
+  statelessly (README, _Spec notes and deviations_).
+
+## [0.2.0] - 2026-11-26
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.0 and `@darmawanweb/ais-its-nest` 0.3.0 (the
 local workarounds for the platform issues this service reported are gone), the backend gaps the
 web app reported for the admin pages, and the security hardening made after 0.1.0. Migrations
-`0003` and `0004` only add nullable columns and a `CHECK`; 0.1.0 and 0.2.0 replicas can run side
-by side during a rolling update, but only 0.2.0 serves the new routes, captures audit names and
-enforces API key expiry and rotation grace periods (see the README, Operations).
+`0003` and `0004` only add nullable columns and a `CHECK`, `0005` creates the audit outbox table;
+0.1.0 and 0.2.0 replicas can run side by side during a rolling update, but only 0.2.0 serves the
+new routes, captures audit names, queues its audit records in the outbox and enforces API key
+expiry and rotation grace periods (see the README, Operations).
 
 ### Added
 
-- Audit records carry `actorName`, `actorEmail`, `orgName` and `targetLabel`, stored by the
-  `auth-audit` consumer as they are when the record arrives (migration `0003`): the actor's name
-  and e-mail or the API key's name, the organization's name, and this service's targets from its
-  tables (users `Name <e-mail>`, organizations, API keys `Name (sk_<id>)`, invitations by address)
-  or other services' targets from the producer's `meta.targetLabel` / `meta.name`. Renames and
-  deletions no longer change history; rows of 0.1.0 show the current names. `pnpm seed:demo`
-  stores the names too.
+- Audit records carry `actorName`, `actorEmail`, `orgName` and `targetLabel` (migration `0003`):
+  the actor's name and e-mail or the API key's name, the organization's name, and this service's
+  targets from its tables (users `Name <e-mail>`, organizations, API keys `Name (sk_<id>)`,
+  invitations by address) or other services' targets from the producer's `meta.targetLabel` /
+  `meta.name`. This service's own records carry the names read in the transaction of the change
+  they describe (`meta.auditLabels`, which the `auth-audit` consumer stores as the names and drops
+  from `meta`; `organization.delete` and `membership.invite.cancel` are recorded before the row
+  goes), so renames, deletions and a relay or consumer backlog (NATS outage, lag) do not change
+  their history. Other services' records get the names as they are when the record arrives. Rows
+  of 0.1.0 show the current names. `pnpm seed:demo` stores the names too.
 - `GET /api/v2/audit-logs` filters `actorEmail` (case-insensitive) and `actionPrefix` (e.g.
   `membership.`, matched literally).
 - `GET /api/v2/audit-logs/actions?actionPrefix&orgId&from&to` (`audit:read`, same scope): the
@@ -36,21 +87,30 @@ enforces API key expiry and rotation grace periods (see the README, Operations).
   the first byte are problem details, a failure mid-transfer aborts the connection.
 - `POST /api/v2/organizations/:id/invitations/:invitationId/resend` (`user:manage`, optional body
   `{ locale }`) → `200 SentInvitationDto`: a new link replaces the old one (which stops working),
-  role and name stay, the role is checked again against the organization's kind; at most 3 resends
-  per invitation and hour (`429 RATE_LIMITED`). Audited as `membership.invite.resend`.
+  role and name stay, the role is checked again against the organization's kind. Invitation
+  e-mails have a budget per address and organization: 4 per hour — the invitation and 3 more,
+  whether resent, renewed by `POST …/members` for the pending address, or sent anew after a
+  withdrawal — then `429 RATE_LIMITED` (with `Retry-After`; the previous link keeps working). It
+  is consumed only once the invitation was found in the organization, so ids of another tenant's
+  invitations cannot use it up. Audited as `membership.invite.resend`.
 - `InvitationDto.invitedByName` (current name of the inviting admin).
 - `GET /api/v2/organizations` rows carry `memberCount` and `apiKeyCount` (keys that work now), and
   `GET /api/v2/organizations/stats?search` (`org:manage`) answers
   `{ total, byKind: { shipping_company, authority, platform, research } }` over every page.
 - `GET /api/v2/users` accepts `ids=a,b,c` (batch lookup of up to 100 ids) and `orgId` (members of
   an organization).
-- API keys may expire: `POST /api/v2/api-keys { expiresAt }` (in the future, else
-  `400 VALIDATION_FAILED`); introspection treats the key as inactive from then on. `ApiKeyDto`
+- API keys may expire: `POST /api/v2/api-keys { expiresAt }`, an ISO-8601 UTC timestamp with
+  seconds and `Z` (`2027-01-01T00:00:00Z`, contracts `isIsoDateTime`) in the future; anything else
+  — week or ordinal dates, the basic format, signed years, offsets, times without a zone, `null`,
+  a past time — answers `400 VALIDATION_FAILED` (`field: expiresAt`). Introspection treats the key
+  as inactive from then on. `ApiKeyDto`
   gains `expiresAt`, `status` (`active` | `expired` | `revoked`), `rotatedAt` and
   `previousKeyExpiresAt` (migration `0004`).
 - `POST /api/v2/api-keys/:id/rotate { gracePeriodMin? }` (`api_key:manage`): a new secret,
   returned once, for the same key id and prefix (telemetry binds devices to the key id); the
-  replaced secret keeps working for the grace period (default 24 h, at most 7 days, 0 = at once).
+  replaced secret keeps working for the grace period (an integer number of minutes, default 24 h,
+  at most 7 days, 0 = at once; `null` answers `400 VALIDATION_FAILED`, it never removes the grace
+  period). The body may be omitted (`requestBody.required: false` in `openapi.json`).
   An `org_admin` cannot rotate a key whose scopes it could not grant (`403 SCOPE_NOT_GRANTABLE`,
   e.g. `ais:ingest`); revoked or expired keys answer `409 API_KEY_INACTIVE`. Audited as
   `api_key.rotate`; `aisits_auth_api_key_introspections_total{outcome="active_previous"}` counts
@@ -60,14 +120,28 @@ enforces API key expiry and rotation grace periods (see the README, Operations).
 
 ### Changed
 
+- This service's own audit records go through the transactional outbox (kit
+  `AuditService.enqueue` and `OutboxModule` in per-key mode, migration `0005_audit_outbox.sql`,
+  `src/db/transactions.ts`): each is written in the transaction of the change it describes, so a
+  NATS outage delays it instead of dropping it (it was best effort, counted only in
+  `aisits_audit_failures_total`) and a rolled-back change is never recorded. `membership.invite`,
+  `membership.invite.resend`, `auth.password.reset_request` and `auth.signing_key.rotate` are
+  queued right after the e-mail request or the key store transaction whose outcome they report
+  (durable, not atomic); `auth.login.failed` stays best effort (no outbox row per attempt). E-mail
+  requests stay out of the outbox: they carry the raw link token, which the database never stores.
 - `@darmawanweb/ais-its-contracts` ^0.4.0 and `@darmawanweb/ais-its-nest` ^0.3.0. Metric fields
   use the kit's `Counter` type (`src/common/metrics.ts` removed); API key hashes come from contracts
   `hashApiKey` (same SHA-256 hex, now asynchronous).
 - `openapi.json` declares the refresh cookie as the security scheme `refreshCookie`
   (`apiKey` in the cookie `aisits_rt`, kit `REFRESH_COOKIE_SECURITY_SCHEME`) on refresh and
-  logout, the page maximum of 1 000 000, `uuid` path parameters and the new routes.
+  logout, the page maximum of 1 000 000, `uuid` path parameters and the new routes; the bodies of
+  `POST /api-keys/:id/rotate` and `POST …/invitations/:invitationId/resend` are optional
+  (`requestBody.required: false`) and `gracePeriodMin` is an `integer`.
 - Malformed path ids answer `400 VALIDATION_FAILED` with the parameter as `field` (kit
   `@UuidParam()` instead of `ParseUUIDPipe`).
+- `POST /api/v2/auth/keys/rotate` is guarded by the kit's `@RequirePlatformAdmin()` instead of an
+  in-handler check: other callers get `403 PLATFORM_ADMIN_REQUIRED` (was `403 FORBIDDEN`), and
+  `openapi.json` documents `x-required-roles: ["super_admin"]`.
 - `PATCH /api/v2/organizations/:id` refuses `null` for `name`, `slug` and `kind`
   (`400 VALIDATION_FAILED`) instead of failing on the `NOT NULL` column.
 - The `auth-audit` consumer dead-letters a record the database can never store (SQLSTATE classes
@@ -111,7 +185,10 @@ enforces API key expiry and rotation grace periods (see the README, Operations).
   and a duplicate e-mail). Failures the service logs itself — background work (the
   forgot-password lookup), the periodic jobs (housekeeping, key retirement) and the signing key
   reload — used drizzle's message, which lists every bound value (e.g. the looked-up e-mail
-  address); they are logged with `sanitizeError` now.
+  address); they are logged with `sanitizeError` now. So are the failures of the CLIs
+  (`src/common/cli.ts`, exit code 1): `pnpm rotate:key-secret` no longer logs the new sealed MFA
+  secret of a failed re-seal, `pnpm seed:demo` no longer prints the argon2id hash of
+  `SEED_DEMO_PASSWORD` when an insert fails.
 - `pnpm seed:demo` refuses `NODE_ENV=production` unless `SEED_DEMO_ALLOW_PRODUCTION=true` and a
   non-default `SEED_DEMO_PASSWORD` are set, and audits everything it creates.
 
@@ -127,9 +204,15 @@ enforces API key expiry and rotation grace periods (see the README, Operations).
   neither logs the user out nor turns the retry into a reuse detection.
 - The audit consumer stores events with characters PostgreSQL refuses (U+0000, lone surrogates)
   or absurdly nested `meta` instead of retrying them until they reach the DLQ.
+- Sign-in writes the session, its refresh token and `last_login_at` in one transaction (they were
+  separate statements, so a failure in between left a session without token), and a failed
+  token signature now rolls the new session back. `POST /auth/switch-org` keeps the session's
+  organization when the access token cannot be signed (`503`), instead of switching it without
+  answering a token.
 - `openapi.json` no longer references an undeclared security scheme (`aisits_rt`).
 - The Docker image no longer installs test-only packages (`testcontainers`, `@nestjs/testing`
-  and their tree: dockerode, ssh2, archiver, …) nor terminus' optional gRPC peers.
+  and their tree: dockerode, ssh2, archiver, …), terminus' optional gRPC peers nor
+  `@opentelemetry/sdk-node` (about 460 MB uncompressed, 182 MB of it `node_modules`).
 
 ## [0.1.0] - 2026-11-21
 
@@ -173,5 +256,7 @@ enforces API key expiry and rotation grace periods (see the README, Operations).
   `aisits_auth_audit_logs_persisted_total`; unit and integration tests; OpenAPI document; Docker
   image.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-auth-service/releases/tag/v0.1.0

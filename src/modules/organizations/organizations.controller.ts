@@ -22,6 +22,7 @@ import {
   Req,
 } from '@nestjs/common';
 import {
+  ApiBody,
   ApiConflictResponse,
   ApiCreatedResponse,
   ApiNoContentResponse,
@@ -51,6 +52,11 @@ import {
 } from './dto/organization.dto.js';
 import { MembersService } from './members.service.js';
 import { OrganizationsService } from './organizations.service.js';
+
+/** The invitation e-mail budget (`AuthThrottle.consumeInvitationEmail`), as the routes that send one describe it. */
+const INVITATION_EMAIL_LIMIT =
+  'At most 4 invitation e-mails per address and organization and hour: the invitation and 3 more, whether resent, ' +
+  'renewed by inviting the pending address again, or sent anew after a withdrawal (429 RATE_LIMITED with Retry-After beyond).';
 
 /** Organizations (tenants): `/api/v2/organizations`. */
 @ApiTags('organizations')
@@ -183,13 +189,15 @@ export class MembersController {
   @ApiOperation({
     summary: 'Invite an address to the organization (it joins on acceptance)',
     description:
-      'Creates an invited account for unknown addresses and e-mails an invitation link (accepted with POST /auth/password/reset). Existing accounts are never attached directly, and the answer is the same for new and existing addresses. Inviting a pending address again renews its link.',
+      'Creates an invited account for unknown addresses and e-mails an invitation link (accepted with POST /auth/password/reset). Existing accounts are never attached directly, and the answer is the same for new and existing addresses. Inviting a pending address again renews its link. ' +
+      INVITATION_EMAIL_LIMIT,
   })
   @ApiCreatedResponse({ type: SentInvitationDto })
   @ApiConflictResponse({
     description: 'MEMBER_ALREADY_EXISTS, INVITATION_CONFLICT (retry)',
   })
   @ApiUnprocessableEntityResponse({ description: 'ROLE_NOT_GRANTABLE' })
+  @ApiTooManyRequestsResponse({ description: 'RATE_LIMITED (Retry-After)' })
   async invite(
     @UuidParam() orgId: string,
     @Body() body: InviteMemberDto,
@@ -275,8 +283,11 @@ export class InvitationsController {
     description:
       'Renews a pending or expired invitation: a new link valid INVITE_TTL_HOURS replaces the previous one (which stops ' +
       'working), role and name stay, the sender becomes the inviter. The role is checked again against the kind of the ' +
-      'organization. At most 3 resends per invitation and hour (429 RATE_LIMITED with Retry-After beyond).',
+      'organization. The body may be omitted. ' +
+      INVITATION_EMAIL_LIMIT,
   })
+  // The body may be omitted (default locale): not `required` for generated clients.
+  @ApiBody({ type: ResendInvitationDto, required: false })
   @ApiOkResponse({ type: SentInvitationDto })
   @ApiNotFoundResponse({
     description: 'INVITATION_NOT_FOUND (also once accepted or withdrawn)',

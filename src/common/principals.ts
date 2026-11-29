@@ -14,17 +14,6 @@ export function requireUser(principal: Principal): UserPrincipal {
   return principal;
 }
 
-/** Throws `403 FORBIDDEN` unless the principal is a super admin (spec §13.1 `[super_admin]`). */
-export function assertPlatformAdmin(principal: Principal): UserPrincipal {
-  const user = requireUser(principal);
-  if (!user.isPlatformAdmin) {
-    throw new ForbiddenError('Only platform administrators may do this', {
-      extra: { requiredRole: 'super_admin' },
-    });
-  }
-  return user;
-}
-
 /** Client facts of a request recorded with sessions. */
 export interface ClientInfo {
   /** A valid IPv4/IPv6 address (`sessions.ip` is `inet`), else `null`. */
@@ -48,6 +37,7 @@ const USER_AGENT_MAX_LENGTH = 512;
  * and IPv6 zone ids stripped, `null` for anything that is not an address,
  * the same rule `AuditService` applies to audit ips), and the user agent.
  * Sessions and every throttle key use this value.
+ * @method security.client_ip
  */
 export function clientInfo(request: ClientRequestFacts): ClientInfo {
   const agent = request.headers?.['user-agent'];

@@ -339,6 +339,91 @@ describe('API keys and internal introspection', () => {
     });
   });
 
+  it('accepts only ISO-8601 UTC timestamps as expiresAt (400, never a 500 or a misread date)', async () => {
+    const org = await service.createOrganization();
+    const orgAdmin = await service.createUser({
+      memberships: [{ orgId: org.id, role: 'org_admin' }],
+    });
+    const session = await service.login(orgAdmin.email, TEST_PASSWORD);
+    for (const expiresAt of [
+      '2027-W05', // week date: Date cannot read it (was a 500)
+      '2027-123', // ordinal date (was a 500)
+      '20270101', // basic format (was a 500)
+      '-2027-01-01', // negative year (was stored as 2027-01-01)
+      '2027-01-01T10:00', // no zone (was read in the server's time zone)
+      '2027-01-01T10:00:00',
+      '2027-01-01T10:00:00+07:00', // not UTC (spec §2: UTC on the wire)
+      '2027-02-30T00:00:00Z', // no such day
+      '2027-01-01',
+      null, // "must be in the future" before
+      1_798_761_600_000,
+    ]) {
+      const response = await service.app.inject({
+        method: 'POST',
+        url: '/api/v2/api-keys',
+        headers: session.headers,
+        payload: { name: 'Odd date', scopes: ['ais:read'], expiresAt },
+      });
+      expect(response.statusCode, JSON.stringify(expiresAt)).toBe(400);
+      expect(response.json()).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        errors: [
+          expect.objectContaining({
+            field: 'expiresAt',
+            code: 'isUtcDateTime',
+          }),
+        ],
+      });
+    }
+    const listedKeys = await service.app.inject({
+      method: 'GET',
+      url: '/api/v2/api-keys',
+      headers: session.headers,
+    });
+    expect(listedKeys.json()).toMatchObject({ meta: { total: 0 } });
+
+    const key = await createKey(session, {
+      name: 'Until 2030',
+      scopes: ['ais:read'],
+      expiresAt: '2030-01-01T00:00:00Z',
+    });
+    expect(key).toMatchObject({
+      status: 'active',
+      expiresAt: '2030-01-01T00:00:00.000Z',
+    });
+  });
+
+  it('refuses a null grace period (400) instead of ending the replaced secret at once', async () => {
+    const org = await service.createOrganization();
+    const orgAdmin = await service.createUser({
+      memberships: [{ orgId: org.id, role: 'org_admin' }],
+    });
+    const session = await service.login(orgAdmin.email, TEST_PASSWORD);
+    const original = await createKey(session, {
+      name: 'Gauge null grace',
+      scopes: ['telemetry:ingest'],
+    });
+    // null used to replace the 24 h default and stop the old secret at once.
+    for (const gracePeriodMin of [null, '5', 1.5, -1]) {
+      const refused = await rotate(session, original.id, { gracePeriodMin });
+      expect(refused.statusCode, JSON.stringify(gracePeriodMin)).toBe(400);
+      const problem = refused.json<{
+        code: string;
+        errors: { field: string }[];
+      }>();
+      expect(problem.code).toBe('VALIDATION_FAILED');
+      expect(new Set(problem.errors.map((error) => error.field))).toEqual(
+        new Set(['gracePeriodMin']),
+      );
+    }
+    // Nothing was rotated: the device's secret still works.
+    expect(await isActive(original.key)).toBe(true);
+    expect(await listed(session, original.id)).toMatchObject({
+      rotatedAt: null,
+      previousKeyExpiresAt: null,
+    });
+  });
+
   it('rotates the secret, keeping id and prefix, with a grace period for the old one', async () => {
     const org = await service.createOrganization();
     const orgAdmin = await service.createUser({

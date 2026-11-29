@@ -63,6 +63,7 @@ export function normalizeTotpCode(code: string): string {
  *
  * @returns the time-step counter the code belongs to, or `null` when the
  *   code is malformed or outside the window.
+ * @method security.totp
  */
 export function verifyTotp(
   secretBase32: string,

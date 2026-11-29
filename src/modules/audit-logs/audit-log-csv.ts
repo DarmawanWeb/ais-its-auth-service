@@ -45,6 +45,7 @@ const FORMULA_START = /^[=+\-@\t\r]/;
  * holds a comma, a quote or a line break.
  *
  * @see https://owasp.org/www-community/attacks/CSV_Injection
+ * @method security.csv_injection
  */
 export function csvCell(value: string | null): string {
   if (value === null) return '';

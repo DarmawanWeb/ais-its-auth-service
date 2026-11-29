@@ -31,12 +31,27 @@ export function apiKeyStatus(
 /**
  * End of a rotation's grace period: the replaced secret is accepted until
  * then; `null` for `0` (it stops working at once).
+ *
+ * @throws {RangeError} for anything but an integer of 0 …
+ *   {@link MAX_ROTATION_GRACE_MIN} (the DTO's bounds): a value that slipped
+ *   past validation — `null` compares `<= 0` — must fail the rotation, not
+ *   silently end the replaced secret at once.
+ * @method security.api_key_rotation
  */
 export function rotationGraceEnd(
   now: Date,
   gracePeriodMin: number,
 ): Date | null {
-  return gracePeriodMin <= 0
+  if (
+    !Number.isInteger(gracePeriodMin) ||
+    gracePeriodMin < 0 ||
+    gracePeriodMin > MAX_ROTATION_GRACE_MIN
+  ) {
+    throw new RangeError(
+      `Invalid rotation grace period: ${String(gracePeriodMin)} minutes`,
+    );
+  }
+  return gracePeriodMin === 0
     ? null
     : new Date(now.getTime() + gracePeriodMin * 60_000);
 }

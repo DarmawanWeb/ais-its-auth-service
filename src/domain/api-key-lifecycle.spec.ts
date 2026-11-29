@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   apiKeyStatus,
+  MAX_ROTATION_GRACE_MIN,
   pendingGraceEnd,
   rotationGraceEnd,
 } from './api-key-lifecycle.js';
@@ -32,6 +33,26 @@ describe('API key lifecycle', () => {
       '2026-11-23T11:30:00.000Z',
     );
     expect(rotationGraceEnd(NOW, 0)).toBeNull();
+    expect(rotationGraceEnd(NOW, MAX_ROTATION_GRACE_MIN)?.toISOString()).toBe(
+      '2026-11-30T10:00:00.000Z',
+    );
+  });
+
+  it('refuses a grace period outside the DTO bounds instead of ending the old secret at once', () => {
+    // `null <= 0` is true: a null that slipped past validation used to mean "no grace period".
+    for (const invalid of [
+      null,
+      undefined,
+      Number.NaN,
+      -1,
+      1.5,
+      MAX_ROTATION_GRACE_MIN + 1,
+      '5',
+    ]) {
+      expect(() => rotationGraceEnd(NOW, invalid as unknown as number)).toThrow(
+        RangeError,
+      );
+    }
   });
 
   it('shows a grace end only while it is ahead', () => {

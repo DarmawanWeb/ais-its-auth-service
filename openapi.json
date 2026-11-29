@@ -65,7 +65,11 @@
         "summary": "Rotate the signing key (super_admin): the active key becomes retiring",
         "tags": [
           "keys"
-        ]
+        ],
+        "x-required-roles": [
+          "super_admin"
+        ],
+        "description": "Requires a platform administrator (super_admin); other users get 403 PLATFORM_ADMIN_REQUIRED, and API keys are not accepted on this route (401 INVALID_API_KEY)."
       }
     },
     "/api/v2/auth/login": {
@@ -179,7 +183,7 @@
     },
     "/api/v2/auth/refresh": {
       "post": {
-        "description": "Reads the refresh token from the HttpOnly cookie aisits_rt (set by login, MFA verify and refresh; browsers send it automatically). An Origin header, when present, must be one of CORS_ORIGINS or PUBLIC_BASE_URL (403 ORIGIN_NOT_ALLOWED).",
+        "description": "The refresh token cookie aisits_rt is set by login, MFA verify and refresh; browsers send it automatically. An Origin header, when present, must be one of CORS_ORIGINS or PUBLIC_BASE_URL (403 ORIGIN_NOT_ALLOWED).",
         "operationId": "AuthController_refresh",
         "parameters": [],
         "responses": {
@@ -224,7 +228,7 @@
     },
     "/api/v2/auth/logout": {
       "post": {
-        "description": "Reads the refresh token from the HttpOnly cookie aisits_rt (set by login, MFA verify and refresh; browsers send it automatically). An Origin header, when present, must be one of CORS_ORIGINS or PUBLIC_BASE_URL (403 ORIGIN_NOT_ALLOWED).",
+        "description": "The refresh token cookie aisits_rt is set by login, MFA verify and refresh; browsers send it automatically. An Origin header, when present, must be one of CORS_ORIGINS or PUBLIC_BASE_URL (403 ORIGIN_NOT_ALLOWED).",
         "operationId": "AuthController_logout",
         "parameters": [],
         "responses": {
@@ -1312,7 +1316,7 @@
         ]
       },
       "post": {
-        "description": "Creates an invited account for unknown addresses and e-mails an invitation link (accepted with POST /auth/password/reset). Existing accounts are never attached directly, and the answer is the same for new and existing addresses. Inviting a pending address again renews its link.",
+        "description": "Creates an invited account for unknown addresses and e-mails an invitation link (accepted with POST /auth/password/reset). Existing accounts are never attached directly, and the answer is the same for new and existing addresses. Inviting a pending address again renews its link. At most 4 invitation e-mails per address and organization and hour: the invitation and 3 more, whether resent, renewed by inviting the pending address again, or sent anew after a withdrawal (429 RATE_LIMITED with Retry-After beyond).",
         "operationId": "MembersController_invite",
         "parameters": [
           {
@@ -1352,6 +1356,9 @@
           },
           "422": {
             "description": "ROLE_NOT_GRANTABLE"
+          },
+          "429": {
+            "description": "RATE_LIMITED (Retry-After)"
           },
           "default": {
             "description": "Problem details (RFC 9457)",
@@ -1571,7 +1578,7 @@
     },
     "/api/v2/organizations/{id}/invitations/{invitationId}/resend": {
       "post": {
-        "description": "Renews a pending or expired invitation: a new link valid INVITE_TTL_HOURS replaces the previous one (which stops working), role and name stay, the sender becomes the inviter. The role is checked again against the kind of the organization. At most 3 resends per invitation and hour (429 RATE_LIMITED with Retry-After beyond).",
+        "description": "Renews a pending or expired invitation: a new link valid INVITE_TTL_HOURS replaces the previous one (which stops working), role and name stay, the sender becomes the inviter. The role is checked again against the kind of the organization. The body may be omitted. At most 4 invitation e-mails per address and organization and hour: the invitation and 3 more, whether resent, renewed by inviting the pending address again, or sent anew after a withdrawal (429 RATE_LIMITED with Retry-After beyond).",
         "operationId": "InvitationsController_resend",
         "parameters": [
           {
@@ -1596,7 +1603,7 @@
           }
         ],
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
@@ -1851,7 +1858,7 @@
           }
         ],
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
@@ -2385,7 +2392,7 @@
   "info": {
     "title": "AIS Maritime Intelligence — AIS ITS Auth Service",
     "description": "Identity, organizations, memberships and roles, sessions, JWT signing keys and JWKS, API keys, MFA and the central audit log",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "contact": {}
   },
   "tags": [
@@ -3775,7 +3782,8 @@
           "expiresAt": {
             "type": "string",
             "format": "date-time",
-            "description": "The key stops working at this time (ISO-8601, in the future); absent: no expiry"
+            "example": "2027-01-01T00:00:00Z",
+            "description": "The key stops working at this time: an ISO-8601 UTC timestamp (Z suffix) in the future; absent: no expiry (null is refused)"
           }
         },
         "required": [
@@ -3898,11 +3906,11 @@
         "type": "object",
         "properties": {
           "gracePeriodMin": {
-            "type": "number",
+            "type": "integer",
             "minimum": 0,
             "maximum": 10080,
             "default": 1440,
-            "description": "Minutes the replaced secret keeps working (0: it stops at once; at most 7 days)"
+            "description": "Minutes the replaced secret keeps working (0: it stops at once; at most 7 days); absent: the default, null is refused"
           }
         }
       },

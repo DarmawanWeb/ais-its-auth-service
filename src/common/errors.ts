@@ -134,6 +134,17 @@ export const AuthErrors = {
       },
     ),
 
+  /** `expiresAt` of a new key is no date (the DTO's `@IsUtcDateTime()` lets none through). */
+  invalidExpiry: (): ValidationFailedError =>
+    new ValidationFailedError([
+      {
+        field: 'expiresAt',
+        message:
+          'expiresAt must be an ISO-8601 UTC timestamp such as 2027-01-01T00:00:00Z',
+        code: 'isUtcDateTime',
+      },
+    ]),
+
   /** `expiresAt` of a new key must lie in the future. */
   expiryInPast: (): ValidationFailedError =>
     new ValidationFailedError([

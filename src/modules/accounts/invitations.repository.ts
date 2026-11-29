@@ -196,8 +196,9 @@ export class InvitationsRepository {
   async deleteInOrg(
     id: string,
     orgId: string,
+    executor: Executor = this.db,
   ): Promise<MembershipInvitationRow | undefined> {
-    const [row] = await this.db
+    const [row] = await executor
       .delete(membershipInvitations)
       .where(
         and(

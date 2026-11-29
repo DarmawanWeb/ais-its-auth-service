@@ -19,6 +19,7 @@ import {
   Req,
 } from '@nestjs/common';
 import {
+  ApiBody,
   ApiConflictResponse,
   ApiCreatedResponse,
   ApiForbiddenResponse,
@@ -116,6 +117,8 @@ export class ApiKeysController {
       'replaced secret may still pass there for that long after its grace period. A key with a scope the caller could not grant ' +
       '(ais:ingest for org_admins) cannot be rotated by them.',
   })
+  // The body may be omitted (default grace period): not `required` for generated clients.
+  @ApiBody({ type: RotateApiKeyDto, required: false })
   @ApiOkResponse({ type: CreatedApiKeyDto })
   @ApiNotFoundResponse({ description: 'API_KEY_NOT_FOUND' })
   @ApiForbiddenResponse({ description: 'SCOPE_NOT_GRANTABLE' })

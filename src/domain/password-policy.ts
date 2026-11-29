@@ -26,6 +26,7 @@ const DIGIT = /\p{Nd}/u;
  * Checks a candidate password against the policy.
  *
  * @returns every violated rule, in a stable order; empty when the password is acceptable.
+ * @method security.password_policy
  */
 export function checkPasswordPolicy(
   password: string,

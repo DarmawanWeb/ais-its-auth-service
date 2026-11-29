@@ -516,14 +516,15 @@ describe('organizations, invitations and members', () => {
       headers: admin.headers,
     });
     expect(removed.statusCode).toBe(204);
-    // The access token stays valid until it expires (short TTL) …
+    // The session ends with the membership: its access token no longer
+    // works on this service's routes …
     const me = await service.app.inject({
       method: 'GET',
       url: '/api/v2/me',
       headers: session.headers,
     });
-    expect(me.statusCode).toBe(200);
-    // … but the session cannot be refreshed any more.
+    expect(me.statusCode).toBe(401);
+    // … and it cannot be refreshed any more.
     const refresh = await service.app.inject({
       method: 'POST',
       url: '/api/v2/auth/refresh',
@@ -701,7 +702,8 @@ describe('organizations, invitations and members', () => {
         })
       ).statusCode,
     ).toBe(403);
-    // Three resends per invitation and hour: the third passes, the fourth is throttled.
+    // 4 invitation e-mails per address and hour: the invitation and three
+    // resends pass (the first above), the fourth resend is throttled.
     for (const expected of [200, 200, 429]) {
       const response = await service.app.inject({
         method: 'POST',
@@ -730,6 +732,117 @@ describe('organizations, invitations and members', () => {
     });
     expect(gone.statusCode).toBe(404);
     expect(gone.json()).toMatchObject({ code: 'INVITATION_NOT_FOUND' });
+  });
+
+  it('counts every invitation e-mail to an address against its organization’s budget only', async () => {
+    const orgA = await createOrganization('PT Batas Kirim', 'research');
+    const orgB = await createOrganization('PT Batas Asing', 'research');
+    const adminA = await service.createUser({
+      email: service.email('budget-admin-a'),
+      memberships: [{ orgId: orgA.id, role: 'org_admin' }],
+    });
+    const adminB = await service.createUser({
+      email: service.email('budget-admin-b'),
+      memberships: [{ orgId: orgB.id, role: 'org_admin' }],
+    });
+    const sessionA = await service.login(adminA.email, TEST_PASSWORD);
+    const sessionB = await service.login(adminB.email, TEST_PASSWORD);
+    const resend = (session: Session, orgId: string, invitationId: string) =>
+      service.app.inject({
+        method: 'POST',
+        url: `/api/v2/organizations/${orgId}/invitations/${invitationId}/resend`,
+        headers: session.headers,
+        payload: {},
+      });
+
+    // Ids of another organization's invitation: 404, and B's budget stays whole.
+    const foreign = await invite(sessionB, orgB.id, {
+      email: service.email('budget-foreign'),
+      name: 'Foreign Invitee',
+      role: 'viewer',
+    });
+    expect(foreign.statusCode).toBe(201);
+    const foreignId = foreign.json<InvitationBody>().id;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const probe = await resend(sessionA, orgA.id, foreignId);
+      expect(probe.statusCode).toBe(404);
+      expect(probe.json()).toMatchObject({ code: 'INVITATION_NOT_FOUND' });
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect((await resend(sessionB, orgB.id, foreignId)).statusCode).toBe(200);
+    }
+
+    // Inviting a pending address again counts like a resend: the invitation
+    // and 3 more e-mails per hour, then 429 — and the last link keeps working.
+    const pending = service.email('budget-pending');
+    let lastLinkAfter = 0;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      lastLinkAfter = await service.lastEmailSequence();
+      const renewed = await invite(sessionA, orgA.id, {
+        email: pending,
+        name: 'Pending Person',
+        role: 'viewer',
+      });
+      expect(renewed.statusCode).toBe(201);
+      expect(renewed.json()).toMatchObject({ invitationSent: true });
+    }
+    const pendingId = (await invitations(sessionA, orgA.id)).find(
+      (entry) => entry.email === pending,
+    )?.id;
+    expect(pendingId).toBeDefined();
+    const throttledInvite = await invite(sessionA, orgA.id, {
+      email: pending,
+      name: 'Pending Person',
+      role: 'viewer',
+    });
+    expect(throttledInvite.statusCode).toBe(429);
+    expect(throttledInvite.json()).toMatchObject({ code: 'RATE_LIMITED' });
+    expect(throttledInvite.headers['retry-after']).toBeDefined();
+    const throttledResend = await resend(sessionA, orgA.id, pendingId ?? '');
+    expect(throttledResend.statusCode).toBe(429);
+    // Super admins share the organization's budget for the address.
+    expect((await resend(admin, orgA.id, pendingId ?? '')).statusCode).toBe(
+      429,
+    );
+    expect(
+      (await accept(pending, lastLinkAfter, 'Throttled2026x')).statusCode,
+    ).toBe(204);
+
+    // Withdrawing and inviting again counts too.
+    const withdrawn = service.email('budget-withdrawn');
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const sent = await invite(sessionA, orgA.id, {
+        email: withdrawn,
+        name: 'Withdrawn Person',
+        role: 'viewer',
+      });
+      expect(sent.statusCode).toBe(201);
+      const cancelled = await service.app.inject({
+        method: 'DELETE',
+        url: `/api/v2/organizations/${orgA.id}/invitations/${sent.json<InvitationBody>().id}`,
+        headers: sessionA.headers,
+      });
+      expect(cancelled.statusCode).toBe(204);
+    }
+    expect(
+      (
+        await invite(sessionA, orgA.id, {
+          email: withdrawn,
+          name: 'Withdrawn Person',
+          role: 'viewer',
+        })
+      ).statusCode,
+    ).toBe(429);
+    // The same address in another organization has its own budget.
+    expect(
+      (
+        await invite(sessionB, orgB.id, {
+          email: withdrawn,
+          name: 'Withdrawn Person',
+          role: 'viewer',
+        })
+      ).statusCode,
+    ).toBe(201);
   });
 
   it('lists organizations with member and API key counts, and counts them per kind', async () => {

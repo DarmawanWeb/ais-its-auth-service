@@ -2,7 +2,10 @@ import {
   API_KEY_SCOPES,
   type ApiKeyScope,
 } from '@darmawanweb/ais-its-contracts/auth';
-import { PageQueryDto } from '@darmawanweb/ais-its-nest/http';
+import {
+  IsOptionalNotNull,
+  PageQueryDto,
+} from '@darmawanweb/ais-its-nest/http';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import {
@@ -13,7 +16,6 @@ import {
   IsBoolean,
   IsIn,
   IsInt,
-  IsISO8601,
   IsOptional,
   IsString,
   IsUUID,
@@ -23,6 +25,7 @@ import {
 } from 'class-validator';
 
 import { TrimmedInput } from '../../../common/dto.js';
+import { IsUtcDateTime } from '../../../common/validation.js';
 import type { ApiKeyRow } from '../../../db/database.js';
 import {
   API_KEY_STATUSES,
@@ -172,25 +175,30 @@ export class CreateApiKeyDto {
   readonly orgId?: string;
 
   @ApiPropertyOptional({
+    type: String,
     format: 'date-time',
+    example: '2027-01-01T00:00:00Z',
     description:
-      'The key stops working at this time (ISO-8601, in the future); absent: no expiry',
+      'The key stops working at this time: an ISO-8601 UTC timestamp (Z suffix) in the future; absent: no expiry (null is refused)',
   })
-  @IsOptional()
-  @IsISO8601({ strict: true, strictSeparator: true })
+  @IsOptionalNotNull()
+  @IsUtcDateTime()
   readonly expiresAt?: string;
 }
 
 /** `POST /api-keys/:id/rotate` (the body may be omitted). */
 export class RotateApiKeyDto {
   @ApiPropertyOptional({
+    type: 'integer',
     minimum: 0,
     maximum: MAX_ROTATION_GRACE_MIN,
     default: DEFAULT_ROTATION_GRACE_MIN,
     description:
-      'Minutes the replaced secret keeps working (0: it stops at once; at most 7 days)',
+      'Minutes the replaced secret keeps working (0: it stops at once; at most 7 days); absent: the default, null is refused',
   })
-  @IsOptional()
+  // Not @IsOptional(): it lets null through, which would replace the
+  // default and end the replaced secret at once.
+  @IsOptionalNotNull()
   @IsInt()
   @Min(0)
   @Max(MAX_ROTATION_GRACE_MIN)

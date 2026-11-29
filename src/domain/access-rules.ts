@@ -76,6 +76,7 @@ export const PLATFORM_ONLY_SCOPES: readonly ApiKeyScope[] = ['ais:ingest'];
  * `telemetry:ingest` (the telemetry service refuses vessels outside the
  * key's organization, §13.4) and `ais:read` (AIS data every tenant may
  * read, §8.5).
+ * @method security.api_key_scope_grant
  */
 export function grantableScopes(
   actor: Pick<Actor, 'isPlatformAdmin'>,

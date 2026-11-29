@@ -6,6 +6,7 @@ import { RedisModule } from '@darmawanweb/ais-its-nest/redis';
 import { Module } from '@nestjs/common';
 
 import * as schema from './db/schema.js';
+import { TransactionsModule } from './db/transactions.module.js';
 import { ApiKeysModule } from './modules/api-keys/api-keys.module.js';
 import { AuditLogsModule } from './modules/audit-logs/audit-logs.module.js';
 import { AuthenticationModule } from './modules/authentication/authentication.module.js';
@@ -46,6 +47,9 @@ import { MIGRATIONS_DIR } from './service.js';
       },
     }),
     AuditModule,
+    // Audited changes commit with their audit record (transactional outbox,
+    // relayed to AUDIT by the kit's OutboxRelay; migration 0005).
+    TransactionsModule,
     KeysModule,
     AuthenticationModule,
     PasswordsModule,

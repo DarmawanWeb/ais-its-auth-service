@@ -42,6 +42,7 @@ export const WEB_ORIGIN = 'http://localhost:5173';
 
 /** The tables of the service, emptied before every test file. */
 const TABLES = [
+  'outbox',
   'audit_logs',
   'api_keys',
   'password_reset_tokens',

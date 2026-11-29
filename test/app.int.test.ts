@@ -5,6 +5,7 @@ import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from 'jose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { KeyRetirementJob } from '../src/modules/keys/key-retirement.job.js';
+import { IMPLEMENTED_METHOD_IDS } from '../src/modules/methodology/implemented-methods.js';
 import { SERVICE } from '../src/service.js';
 import {
   startTestService,
@@ -117,7 +118,7 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
     expect(forged.statusCode).toBe(401);
   });
 
-  it('serves the methodology (no catalog method) to a signed-in user', async () => {
+  it('serves the 13 security methods of the catalog to a signed-in user', async () => {
     const admin = await service.loginAdmin();
     const response = await service.app.inject({
       method: 'GET',
@@ -125,7 +126,29 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
       headers: admin.headers,
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ service: SERVICE.name, methods: [] });
+    const body = response.json<{
+      service: string;
+      methods: {
+        id: string;
+        catalogued: boolean;
+        domain: string;
+        status: string;
+        references: { id: string }[];
+      }[];
+    }>();
+    expect(body.service).toBe(SERVICE.name);
+    expect(body.methods.map((method) => method.id).sort()).toEqual(
+      [...IMPLEMENTED_METHOD_IDS].sort(),
+    );
+    expect(body.methods).toHaveLength(13);
+    for (const method of body.methods) {
+      expect(method, method.id).toMatchObject({
+        catalogued: true,
+        domain: 'security',
+        status: 'implemented',
+      });
+      expect(method.references.length, method.id).toBeGreaterThan(0);
+    }
   });
 
   it('issues access tokens that verify against the served JWKS', async () => {
@@ -222,6 +245,10 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
       headers: session.headers,
     });
     expect(denied.statusCode).toBe(403);
+    // The kit guard (`@RequirePlatformAdmin()`), before the handler runs.
+    expect(denied.json<{ code: string }>().code).toBe(
+      'PLATFORM_ADMIN_REQUIRED',
+    );
   });
 
   it('retires a rotated key once its successor is older than the grace period', async () => {
@@ -353,6 +380,10 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
         refreshCookie: [],
       });
     }
+    // Platform-wide operations document their role (`@RequirePlatformAdmin()`).
+    const rotate = document.paths['/api/v2/auth/keys/rotate']
+      ?.post as unknown as Record<string, unknown> | undefined;
+    expect(rotate?.['x-required-roles']).toEqual(['super_admin']);
     // Page-based lists document the page maximum of spec §5.
     const listUsers = document.paths['/api/v2/users']?.get as unknown as {
       parameters: { name: string; schema: { maximum?: number } }[];
@@ -361,6 +392,35 @@ describe(`${SERVICE.packageName} platform behaviour, bootstrap and signing keys`
       listUsers.parameters.find((parameter) => parameter.name === 'page')
         ?.schema.maximum,
     ).toBe(1_000_000);
+    // Bodies that may be omitted are not `required` (generated clients
+    // would force one), and integer fields say so.
+    for (const path of [
+      '/api/v2/api-keys/{id}/rotate',
+      '/api/v2/organizations/{id}/invitations/{invitationId}/resend',
+    ]) {
+      const operation = document.paths[path]?.post as unknown as
+        { requestBody?: { required?: boolean; content?: unknown } } | undefined;
+      expect(operation?.requestBody?.content, path).toBeDefined();
+      expect(operation?.requestBody?.required, path).toBe(false);
+    }
+    const schemas = (
+      document.components as unknown as {
+        schemas: Record<
+          string,
+          { properties: Record<string, Record<string, unknown>> }
+        >;
+      }
+    ).schemas;
+    expect(schemas.RotateApiKeyDto?.properties.gracePeriodMin).toMatchObject({
+      type: 'integer',
+      minimum: 0,
+      maximum: 10_080,
+      default: 1440,
+    });
+    expect(schemas.CreateApiKeyDto?.properties.expiresAt).toMatchObject({
+      type: 'string',
+      format: 'date-time',
+    });
     const metrics = await service.app.inject({
       method: 'GET',
       url: '/metrics',

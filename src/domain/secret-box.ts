@@ -58,6 +58,7 @@ export function deriveKey(
  * Encrypts `plaintext` bound to `associatedData`.
  *
  * @param iv only for tests (deterministic vectors); a fresh random IV otherwise.
+ * @method security.secret_encryption
  */
 export function sealSecret(
   key: Buffer,

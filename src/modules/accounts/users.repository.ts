@@ -194,8 +194,12 @@ export class UsersRepository {
   }
 
   /** Changes the display name; `undefined` when no user matched. */
-  async setName(id: string, name: string): Promise<UserRow | undefined> {
-    const [row] = await this.db
+  async setName(
+    id: string,
+    name: string,
+    executor: Executor = this.db,
+  ): Promise<UserRow | undefined> {
+    const [row] = await executor
       .update(users)
       .set({ name, updatedAt: sql`now()` })
       .where(eq(users.id, id))
@@ -204,8 +208,8 @@ export class UsersRepository {
   }
 
   /** Records a successful sign-in. */
-  async recordLogin(id: string): Promise<void> {
-    await this.db
+  async recordLogin(id: string, executor: Executor = this.db): Promise<void> {
+    await executor
       .update(users)
       .set({ lastLoginAt: sql`now()` })
       .where(eq(users.id, id));
@@ -218,8 +222,9 @@ export class UsersRepository {
   async setMfa(
     id: string,
     mfa: { readonly secretEnc: string | null; readonly enabled: boolean },
+    executor: Executor = this.db,
   ): Promise<void> {
-    await this.db
+    await executor
       .update(users)
       .set({
         mfaSecretEnc: mfa.secretEnc,

@@ -28,11 +28,13 @@ import {
   DEMO_USERS,
   DemoSeeder,
 } from '../src/modules/bootstrap/demo-seeder.js';
+import { BOOTSTRAP_ADMIN_NAME } from '../src/modules/bootstrap/platform-bootstrap.service.js';
 import { PasswordHasher } from '../src/modules/crypto/password-hasher.service.js';
 
 import {
   type Session,
   startTestService,
+  TEST_ADMIN,
   TEST_PASSWORD,
   type TestService,
   WEB_ORIGIN,
@@ -100,11 +102,14 @@ describe('central audit log (consumer auth-audit, GET /audit-logs)', () => {
   };
   const app = () => service.app;
 
-  /** Publishes an `audit.recorded.v1` of service `fleet` with these fields. */
-  const publishRecord = async (data: Partial<AuditRecordedV1>) => {
+  /** Publishes an `audit.recorded.v1` of service `source` (default `fleet`) with these fields. */
+  const publishRecord = async (
+    data: Partial<AuditRecordedV1>,
+    source = 'fleet',
+  ) => {
     const envelope = makeEnvelope({
       type: EVENT_TYPES.AUDIT_RECORDED,
-      source: 'fleet',
+      source,
       data: {
         actorType: 'system',
         actorId: null,
@@ -460,6 +465,167 @@ describe('central audit log (consumer auth-audit, GET /audit-logs)', () => {
       `?orgId=${org.id}&action=engine.create`,
     );
     expect(after.body.data[0]?.orgName).toBe('PT Label Uji');
+  });
+
+  it('keeps the names of the write time when the organization changes before its records are stored', async () => {
+    // Created, renamed and deleted at once: the records reach the consumer
+    // after the changes (as during a NATS outage or consumer lag), so names
+    // read on arrival would be the new name or none at all.
+    const created = await service.app.inject({
+      method: 'POST',
+      url: '/api/v2/organizations',
+      headers: admin.headers,
+      payload: { name: 'PT Sekejap', kind: 'research' },
+    });
+    expect(created.statusCode).toBe(201);
+    const orgId = created.json<{ id: string }>().id;
+    const invitee = service.email('fleeting-invitee');
+    const invited = await service.app.inject({
+      method: 'POST',
+      url: `/api/v2/organizations/${orgId}/members`,
+      headers: admin.headers,
+      payload: { email: invitee, name: 'Fleeting', role: 'viewer' },
+    });
+    expect(invited.statusCode).toBe(201);
+    const cancelled = await service.app.inject({
+      method: 'DELETE',
+      url: `/api/v2/organizations/${orgId}/invitations/${invited.json<{ id: string }>().id}`,
+      headers: admin.headers,
+    });
+    expect(cancelled.statusCode).toBe(204);
+    const renamed = await service.app.inject({
+      method: 'PATCH',
+      url: `/api/v2/organizations/${orgId}`,
+      headers: admin.headers,
+      payload: { name: 'PT Sekejap Baru' },
+    });
+    expect(renamed.statusCode).toBe(200);
+    const deleted = await service.app.inject({
+      method: 'DELETE',
+      url: `/api/v2/organizations/${orgId}`,
+      headers: admin.headers,
+    });
+    expect(deleted.statusCode).toBe(204);
+
+    const records = await waitFor(async () => {
+      const { body } = await auditLogs(admin, `?orgId=${orgId}`);
+      return body.data.length >= 5 ? body.data : undefined;
+    });
+    const byAction = Object.fromEntries(
+      records.map((record) => [record.action, record]),
+    );
+    expect(byAction['organization.create']).toMatchObject({
+      orgName: 'PT Sekejap',
+      targetLabel: 'PT Sekejap',
+    });
+    expect(byAction['membership.invite.cancel']).toMatchObject({
+      orgName: 'PT Sekejap',
+      targetLabel: invitee,
+    });
+    expect(byAction['organization.update']).toMatchObject({
+      orgName: 'PT Sekejap Baru',
+      targetLabel: 'PT Sekejap Baru',
+    });
+    // Captured before the delete, in its transaction.
+    expect(byAction['organization.delete']).toMatchObject({
+      actorName: BOOTSTRAP_ADMIN_NAME,
+      actorEmail: TEST_ADMIN.email,
+      orgName: 'PT Sekejap Baru',
+      targetLabel: 'PT Sekejap Baru',
+    });
+    // The names travel in labels: meta shows only what the change did.
+    for (const record of records)
+      expect(record.meta).not.toHaveProperty('auditLabels');
+  });
+
+  it('stores the target labels other services send, in the list and the CSV export, and the names of auth 0.2.0 records', async () => {
+    const org = await service.createOrganization('research', 'PT Label Lintas');
+    const user = await service.createUser({
+      email: service.email('cross-label'),
+      name: 'Cross Label',
+      memberships: [{ orgId: org.id, role: 'viewer' }],
+    });
+    // fleet names its vessel as it was when the change happened; the
+    // actor's and organization's names are not its to say.
+    const vessel = await publishRecord({
+      actorType: 'user',
+      actorId: user.id,
+      orgId: org.id,
+      action: 'vessel.update',
+      meta: { name: 'KM Nama Lama di meta', fields: ['name'] },
+      labels: {
+        targetLabel: 'KM Sinar Bahari',
+        actorName: 'Spoofed Actor',
+        orgName: 'Spoofed Org',
+      },
+    });
+    // A label another service sends for a user of this service is ignored.
+    const spoofed = await publishRecord({
+      orgId: org.id,
+      action: 'user.export',
+      targetType: 'user',
+      targetId: user.id,
+      labels: { targetLabel: 'Spoofed User' },
+    });
+    // A record written by auth 0.2.0 (names in meta.auditLabels), still
+    // in the outbox or the stream after the upgrade.
+    const legacy = await publishRecord(
+      {
+        actorType: 'user',
+        actorId: user.id,
+        orgId: org.id,
+        action: 'organization.update',
+        targetType: 'organization',
+        targetId: org.id,
+        meta: {
+          fields: ['name'],
+          auditLabels: {
+            actorName: 'Actor 0.2.0',
+            actorEmail: 'actor-020@example.com',
+            orgName: 'PT Nama 0.2.0',
+            targetLabel: 'PT Nama 0.2.0',
+          },
+        },
+      },
+      'auth',
+    );
+    expect(
+      await stored(admin, vessel.id, `?orgId=${org.id}&action=vessel.update`),
+    ).toMatchObject({
+      source: 'fleet',
+      actorName: 'Cross Label',
+      actorEmail: user.email,
+      orgName: 'PT Label Lintas',
+      targetLabel: 'KM Sinar Bahari',
+    });
+    expect(
+      await stored(admin, spoofed.id, `?orgId=${org.id}&action=user.export`),
+    ).toMatchObject({ targetLabel: `Cross Label <${user.email}>` });
+    const old = await stored(
+      admin,
+      legacy.id,
+      `?orgId=${org.id}&action=organization.update`,
+    );
+    expect(old).toMatchObject({
+      source: 'auth',
+      actorName: 'Actor 0.2.0',
+      actorEmail: 'actor-020@example.com',
+      orgName: 'PT Nama 0.2.0',
+      targetLabel: 'PT Nama 0.2.0',
+      meta: { fields: ['name'] },
+    });
+
+    const csv = await service.app.inject({
+      method: 'GET',
+      url: `/api/v2/audit-logs.csv?orgId=${org.id}&action=vessel.update`,
+      headers: admin.headers,
+    });
+    expect(csv.statusCode).toBe(200);
+    const rows = csv.body.split('\r\n').filter((line) => line !== '');
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toContain(
+      `,Cross Label,${user.email},${org.id},PT Label Lintas,vessel.update,vessel,525005223,KM Sinar Bahari,`,
+    );
   });
 
   it('shows the current names for records stored without names (before 0.2.0)', async () => {

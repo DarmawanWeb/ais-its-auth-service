@@ -68,13 +68,13 @@ import { ForwardAuthService } from './forward-auth.service.js';
 import { RefreshCookieJar } from './refresh-cookie.js';
 
 /**
- * What the cookie endpoints add to their security scheme
- * (`refreshCookie`, declared in `openapi.options.ts`).
+ * The CSRF rule of the cookie endpoints (`CookieOriginGuard`), which their
+ * security scheme `refreshCookie` (kit `REFRESH_COOKIE_SECURITY_SCHEME`,
+ * declared in `openapi.options.ts`) cannot express.
  */
-const REFRESH_COOKIE_DESCRIPTION =
-  `Reads the refresh token from the HttpOnly cookie ${REFRESH_COOKIE_NAME} (set by login, MFA verify and refresh; ` +
-  'browsers send it automatically). An Origin header, when present, must be one of CORS_ORIGINS or PUBLIC_BASE_URL ' +
-  '(403 ORIGIN_NOT_ALLOWED).';
+const COOKIE_ORIGIN_RULE =
+  `The refresh token cookie ${REFRESH_COOKIE_NAME} is set by login, MFA verify and refresh; browsers send it ` +
+  'automatically. An Origin header, when present, must be one of CORS_ORIGINS or PUBLIC_BASE_URL (403 ORIGIN_NOT_ALLOWED).';
 
 /**
  * Sign-in, sessions and tokens: `/api/v2/auth` (spec §13.1). The refresh
@@ -152,7 +152,7 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Rotate the refresh cookie and get a new access token',
-    description: REFRESH_COOKIE_DESCRIPTION,
+    description: COOKIE_ORIGIN_RULE,
   })
   @ApiOkResponse({ type: AccessTokenDto })
   @ApiUnauthorizedResponse({
@@ -186,7 +186,7 @@ export class AuthController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary: 'Sign out: revoke the session of the refresh cookie and clear it',
-    description: REFRESH_COOKIE_DESCRIPTION,
+    description: COOKIE_ORIGIN_RULE,
   })
   @ApiNoContentResponse()
   async logout(

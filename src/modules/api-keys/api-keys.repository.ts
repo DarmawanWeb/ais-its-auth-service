@@ -173,8 +173,11 @@ export class ApiKeysRepository {
   }
 
   /** Revokes a key; returns it, also when it was already revoked. */
-  async revoke(id: string): Promise<ApiKeyRow | undefined> {
-    const [row] = await this.db
+  async revoke(
+    id: string,
+    executor: Executor = this.db,
+  ): Promise<ApiKeyRow | undefined> {
+    const [row] = await executor
       .update(apiKeys)
       .set({ revokedAt: sql`coalesce(${apiKeys.revokedAt}, now())` })
       .where(eq(apiKeys.id, id))
