@@ -5,6 +5,7 @@ import {
 } from '@darmawanweb/ais-its-contracts/events';
 import type { OrgRole } from '@darmawanweb/ais-its-contracts/auth';
 import { newId } from '@darmawanweb/ais-its-contracts/domain';
+import { PG_POOL, type Pool } from '@darmawanweb/ais-its-nest/db';
 import { NatsClient } from '@darmawanweb/ais-its-nest/nats';
 import { createRedisClient } from '@darmawanweb/ais-its-nest/redis';
 import {
@@ -282,4 +283,55 @@ export function tokenOfLink(link: unknown): string {
   const match = /#token=([^&]+)$/.exec(String(link));
   if (match?.[1] === undefined) throw new Error(`No token in ${String(link)}`);
   return decodeURIComponent(match[1]);
+}
+
+/**
+ * Races `send` with the deletion of the organization `orgId`, every time
+ * the same way: a second connection locks the organization's row (as its
+ * deletion does first), starts `send`, waits until a write of `sessions` of
+ * the request waits for that lock (the foreign key check of an `org_id`
+ * that names it), then deletes the organization and commits — so the write
+ * finds it gone after having checked it exists.
+ *
+ * @param send the request, e.g. `() => app.inject(…)` (started right away:
+ *   `app.inject()` only sends once something awaits it).
+ */
+export async function raceOrganizationDeletion<T>(
+  service: TestService,
+  orgId: string,
+  send: () => PromiseLike<T>,
+): Promise<T> {
+  const pool = service.app.get<unknown, Pool>(PG_POOL);
+  const deleter = new pg.Client({
+    connectionString: inject('infra').databaseUrl,
+  });
+  await deleter.connect();
+  try {
+    await deleter.query('BEGIN');
+    await deleter.query(
+      `SELECT id FROM ${SERVICE.schema}.organizations WHERE id = $1 FOR UPDATE`,
+      [orgId],
+    );
+    const pending = Promise.resolve(send());
+    await waitFor(
+      async () => {
+        const waiting = await pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE 'update %sessions%'",
+        );
+        return (waiting.rows[0]?.n ?? 0) > 0 ? true : undefined;
+      },
+      {
+        timeoutMs: 10_000,
+        message: 'a sessions write waiting for the organization',
+      },
+    );
+    await deleter.query(
+      `DELETE FROM ${SERVICE.schema}.organizations WHERE id = $1`,
+      [orgId],
+    );
+    await deleter.query('COMMIT');
+    return await pending;
+  } finally {
+    await deleter.end();
+  }
 }

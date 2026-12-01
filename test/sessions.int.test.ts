@@ -1,11 +1,13 @@
 import { ServiceUnavailableError } from '@darmawanweb/ais-its-nest';
 import { PG_POOL, type Pool } from '@darmawanweb/ais-its-nest/db';
+import { decodeJwt } from 'jose';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { SessionsRepository } from '../src/modules/accounts/sessions.repository.js';
 import { TokenService } from '../src/modules/tokens/token.service.js';
 
 import {
+  raceOrganizationDeletion,
   startTestService,
   TEST_ADMIN,
   TEST_PASSWORD,
@@ -382,6 +384,37 @@ describe('login, refresh rotation, logout and throttling', () => {
       payload: { orgId: outsider.id },
     });
     expect(entered.statusCode).toBe(200);
+  });
+
+  it('answers 404 when the organization is deleted while the switch writes it', async () => {
+    const root = await service.createUser({
+      email: service.email('switcher'),
+      platformAdmin: true,
+    });
+    const session = await service.login(root.email, TEST_PASSWORD);
+    const doomed = await service.createOrganization();
+
+    // The switch finds the organization, then its update waits for the row
+    // lock of the organization's deletion, whose commit fails the update's
+    // foreign key check: 404, not 500.
+    const switched = await raceOrganizationDeletion(service, doomed.id, () =>
+      service.app.inject({
+        method: 'POST',
+        url: '/api/v2/auth/switch-org',
+        headers: session.headers,
+        payload: { orgId: doomed.id },
+      }),
+    );
+    expect(switched.statusCode, switched.body).toBe(404);
+    expect(switched.json()).toMatchObject({ code: 'ORGANIZATION_NOT_FOUND' });
+    const pool = service.app.get<unknown, Pool>(PG_POOL);
+    const { rows } = await pool.query<{
+      org_id: string | null;
+      revoked_at: Date | null;
+    }>('SELECT org_id, revoked_at FROM sessions WHERE id = $1', [
+      String(decodeJwt(session.accessToken).sid),
+    ]);
+    expect(rows[0]).toEqual({ org_id: null, revoked_at: null });
   });
 
   it('throttles 5 failed logins per e-mail with 429 RATE_LIMITED and Retry-After', async () => {

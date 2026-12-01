@@ -1,4 +1,11 @@
-import { type Database, InjectDb } from '@darmawanweb/ais-its-nest/db';
+import type { OrgRole } from '@darmawanweb/ais-its-contracts/auth';
+import {
+  type Database,
+  databaseErrorInfo,
+  InjectDb,
+  PG_SQLSTATES,
+  sqlStateOf,
+} from '@darmawanweb/ais-its-nest/db';
 import { Injectable } from '@nestjs/common';
 import {
   and,
@@ -23,6 +30,23 @@ import * as schema from '../../db/schema.js';
 
 const { refreshTokens, sessions, users } = schema;
 
+/** Name of the foreign key of `sessions.org_id` (`0001_init.sql`). */
+export const SESSION_ORG_CONSTRAINT = 'sessions_org_id_fkey';
+
+/**
+ * `true` when `error` (or one of its causes) violates
+ * {@link SESSION_ORG_CONSTRAINT}: a write made an organization active that
+ * does not exist — typically one deleted after the caller read it, whose
+ * deletion committed while the write's foreign key check waited for its row
+ * lock. (The kit has `isUniqueViolation` but no foreign key counterpart.)
+ */
+export function isMissingSessionOrganization(error: unknown): boolean {
+  return (
+    sqlStateOf(error) === PG_SQLSTATES.FOREIGN_KEY_VIOLATION &&
+    databaseErrorInfo(error)?.constraint === SESSION_ORG_CONSTRAINT
+  );
+}
+
 /** A session to open. */
 export interface NewSession {
   readonly id: string;
@@ -45,6 +69,15 @@ export interface RefreshTokenContext {
   readonly token: RefreshTokenRow;
   readonly session: SessionRow;
   readonly user: UserRow;
+}
+
+/** A view to start on a session (`POST /auth/view-as`). */
+export interface NewView {
+  /** The viewed organization (becomes the active one). */
+  readonly orgId: string;
+  readonly role: OrgRole;
+  /** The organization active before the view, made active again by its end. */
+  readonly returnOrgId: string | null;
 }
 
 /** Which of a user's sessions to revoke. */
@@ -78,9 +111,13 @@ export class SessionsRepository {
   /**
    * Finds a refresh token by hash and locks its row (`FOR UPDATE`), so two
    * concurrent refreshes with the same token are serialized: the second one
-   * sees `used_at` and triggers reuse detection. Only the token row is
-   * locked (drizzle renders `FOR UPDATE OF` schema-qualified, which
-   * PostgreSQL rejects, so the session and account are read separately).
+   * sees `used_at` and triggers reuse detection. The session row is locked
+   * too (`FOR NO KEY UPDATE`, the lock the rotation's `last_used_at` update
+   * takes anyway): a view's start or end, an organization switch or a
+   * revocation committed meanwhile is seen, so a refresh never issues a
+   * token for a session state they replaced. Each row is locked by its own
+   * statement (drizzle renders `FOR UPDATE OF` schema-qualified, which
+   * PostgreSQL rejects); the account is read without a lock.
    */
   async lockToken(
     tokenHash: string,
@@ -93,13 +130,107 @@ export class SessionsRepository {
       .for('update')
       .limit(1);
     if (token === undefined) return undefined;
-    const [owner] = await executor
-      .select({ session: sessions, user: users })
+    const [session] = await executor
+      .select()
       .from(sessions)
-      .innerJoin(users, eq(users.id, sessions.userId))
       .where(eq(sessions.id, token.sessionId))
+      .for('no key update')
       .limit(1);
-    return owner === undefined ? undefined : { token, ...owner };
+    if (session === undefined) return undefined;
+    const [user] = await executor
+      .select()
+      .from(users)
+      .where(eq(users.id, session.userId))
+      .limit(1);
+    return user === undefined ? undefined : { token, session, user };
+  }
+
+  /**
+   * One of the user's sessions if it is active, locked for the rest of the
+   * transaction (`FOR NO KEY UPDATE`): view starts and ends and organization
+   * switches of one session are serialized with each other and with its
+   * refreshes.
+   */
+  async lockActive(
+    id: string,
+    userId: string,
+    executor: Executor,
+  ): Promise<SessionRow | undefined> {
+    const [row] = await executor
+      .select()
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.id, id),
+          eq(sessions.userId, userId),
+          isNull(sessions.revokedAt),
+        ),
+      )
+      .for('no key update')
+      .limit(1);
+    return row;
+  }
+
+  /**
+   * Turns an active session that is no view into one: the viewed
+   * organization becomes the active one. `undefined` when the session is
+   * revoked or already a view.
+   */
+  async startView(
+    id: string,
+    view: NewView,
+    executor: Executor,
+  ): Promise<SessionRow | undefined> {
+    const [row] = await executor
+      .update(sessions)
+      .set({
+        orgId: view.orgId,
+        viewAsRole: view.role,
+        viewAsStartedAt: sql`now()`,
+        viewAsReturnOrgId: view.returnOrgId,
+        lastUsedAt: sql`now()`,
+      })
+      .where(
+        and(
+          eq(sessions.id, id),
+          isNull(sessions.revokedAt),
+          isNull(sessions.viewAsRole),
+        ),
+      )
+      .returning();
+    return row;
+  }
+
+  /**
+   * Ends the view of an active session: `orgId` becomes the active
+   * organization again. `undefined` when the session is revoked or no view.
+   * Throws a violation of {@link SESSION_ORG_CONSTRAINT}
+   * ({@link isMissingSessionOrganization}) when `orgId` does not exist,
+   * also when its deletion commits while this runs.
+   */
+  async endView(
+    id: string,
+    orgId: string | null,
+    executor: Executor,
+  ): Promise<SessionRow | undefined> {
+    const [row] = await executor
+      .update(sessions)
+      .set({
+        orgId,
+        viewAsRole: null,
+        viewAsStartedAt: null,
+        viewAsReturnOrgId: null,
+        lastUsedAt: sql`now()`,
+      })
+      .where(
+        and(
+          eq(sessions.id, id),
+          isNull(sessions.revokedAt),
+          isNotNull(sessions.viewAsRole),
+        ),
+      )
+      .returning();
+    return row;
   }
 
   /** Session and account of a refresh token (no lock; logout). */
@@ -146,7 +277,12 @@ export class SessionsRepository {
     return row;
   }
 
-  /** Changes the active organization of a session. */
+  /**
+   * Changes the active organization of a session; `false` when it is revoked
+   * or a view (a view keeps its organization until it ends). Throws a
+   * violation of {@link SESSION_ORG_CONSTRAINT} when `orgId` does not exist,
+   * as {@link endView} does.
+   */
   async setOrg(
     id: string,
     orgId: string | null,
@@ -155,19 +291,31 @@ export class SessionsRepository {
     const rows = await executor
       .update(sessions)
       .set({ orgId, lastUsedAt: sql`now()` })
-      .where(and(eq(sessions.id, id), isNull(sessions.revokedAt)))
+      .where(
+        and(
+          eq(sessions.id, id),
+          isNull(sessions.revokedAt),
+          isNull(sessions.viewAsRole),
+        ),
+      )
       .returning({ id: sessions.id });
     return rows.length > 0;
   }
 
-  /** Revokes one session (token family); `false` when it was not active. */
-  async revoke(id: string, executor: Executor = this.db): Promise<boolean> {
-    const rows = await executor
+  /**
+   * Revokes one session (token family); the revoked row, `undefined` when it
+   * was not active.
+   */
+  async revoke(
+    id: string,
+    executor: Executor = this.db,
+  ): Promise<SessionRow | undefined> {
+    const [row] = await executor
       .update(sessions)
       .set({ revokedAt: sql`now()` })
       .where(and(eq(sessions.id, id), isNull(sessions.revokedAt)))
-      .returning({ id: sessions.id });
-    return rows.length > 0;
+      .returning();
+    return row;
   }
 
   /** Revokes one of the user's own sessions; `false` when it is not theirs or not active. */

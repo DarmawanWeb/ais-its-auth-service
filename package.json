@@ -1,6 +1,6 @@
 {
   "name": "ais-its-auth-service",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Identity, organizations, memberships and roles, sessions, JWT signing keys and JWKS, API keys, MFA and the central audit log",
   "displayName": "AIS ITS Auth Service",

@@ -16,8 +16,12 @@ import { AuthenticationService } from './authentication.service.js';
 import { CookieOriginGuard } from './cookie-origin.guard.js';
 import { ForwardAuthService } from './forward-auth.service.js';
 import { RefreshCookieJar } from './refresh-cookie.js';
+import { ViewAsController } from './view-as.controller.js';
 
-/** Sign-in, MFA, refresh/logout, sessions, switch-org and the gateway verify endpoint. */
+/**
+ * Sign-in, MFA, refresh/logout, sessions, switch-org, view-as and the
+ * gateway verify endpoint.
+ */
 @Module({
   imports: [
     AccountsModule,
@@ -31,6 +35,7 @@ import { RefreshCookieJar } from './refresh-cookie.js';
     AuthController,
     VerifyController,
     SessionsController,
+    ViewAsController,
     MfaController,
   ],
   providers: [

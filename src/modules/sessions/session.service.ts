@@ -28,6 +28,11 @@ import {
   type RefreshRejection,
   refreshTokenExpiry,
 } from '../../domain/refresh-rotation.js';
+import {
+  sessionActor,
+  sessionOrgAccess,
+  sessionRoles,
+} from '../../domain/view-as.js';
 import { MembershipsRepository } from '../accounts/memberships.repository.js';
 import { SessionsRepository } from '../accounts/sessions.repository.js';
 import {
@@ -36,6 +41,7 @@ import {
 } from '../tokens/token.service.js';
 import { actorOf } from './audit-actor.js';
 import { SessionLiveness } from './session-liveness.service.js';
+import { viewEndedEntry } from './view-as.audit.js';
 
 /** A new refresh token for the cookie. */
 export interface RefreshCookie {
@@ -79,7 +85,9 @@ type RefreshOutcome =
  * successor; presenting a consumed token revokes the family
  * (`domain/refresh-rotation.ts`). Roles are recomputed from the memberships
  * at every refresh, so membership changes reach access tokens within
- * `ACCESS_TOKEN_TTL`.
+ * `ACCESS_TOKEN_TTL` — except in a view (`POST /auth/view-as`), whose
+ * refreshes keep issuing exactly the viewed role while the account is a
+ * platform admin (`domain/view-as.ts`).
  */
 @Injectable()
 export class SessionService {
@@ -179,16 +187,19 @@ export class SessionService {
       // Signed before the rotation commits: when signing fails (no signing
       // key loaded, 503) the rotation rolls back and the presented token
       // stays valid, so the client's retry is not mistaken for a reuse.
+      // A view keeps its role and organization (and names its actor).
       const access = await this.tokens.issueAccessToken({
         userId: rotation.user.id,
         sessionId: rotation.session.id,
         orgId: rotation.session.orgId,
-        roles: accessRoles(
-          rotation.role?.role ?? null,
+        roles: sessionRoles(
+          rotation.session,
           rotation.user.isPlatformAdmin,
+          rotation.role?.role ?? null,
         ),
         email: rotation.user.email,
         name: rotation.user.name,
+        actor: sessionActor(rotation.session, rotation.user.id),
       });
       return { ...rotation, access };
     });
@@ -206,7 +217,8 @@ export class SessionService {
 
   /**
    * Revokes the session of a refresh token (logout). Unknown tokens are
-   * ignored: logging out is idempotent.
+   * ignored: logging out is idempotent. Signing out of a view also records
+   * its end (`auth.view_as.end`, reason `logout`).
    */
   async logout(
     presented: string | undefined,
@@ -217,17 +229,23 @@ export class SessionService {
     if (found === undefined) return;
     const { session, user } = found;
     await this.transactions.run(async ({ tx, audit }) => {
-      if (!(await this.sessions.revoke(session.id, tx))) return;
+      // The row as revoked: its organization and view as they were then.
+      const revoked = await this.sessions.revoke(session.id, tx);
+      if (revoked === undefined) return;
+      const actor = actorOf(user, revoked);
       await audit(
         {
           action: 'auth.logout',
           targetType: 'session',
-          targetId: session.id,
-          orgId: session.orgId,
+          targetId: revoked.id,
+          orgId: revoked.orgId,
         },
-        actorOf(user, session),
+        actor,
         request,
       );
+      if (revoked.viewAsRole !== null) {
+        await audit(viewEndedEntry(revoked, 'logout'), actor, request);
+      }
     });
     this.liveness.forget(session.id);
   }
@@ -247,8 +265,9 @@ export class SessionService {
     const context = await this.sessions.lockToken(tokenHash, tx);
     if (context === undefined) return { kind: 'unknown' };
     const { token, session, user } = context;
+    // A view is backed by the platform role, never by a membership.
     const membership =
-      session.orgId === null
+      session.orgId === null || session.viewAsRole !== null
         ? undefined
         : await this.memberships.find(user.id, session.orgId, tx);
     const decision = decideRefresh(
@@ -257,10 +276,11 @@ export class SessionService {
         expiresAt: token.expiresAt,
         sessionRevokedAt: session.revokedAt,
         userStatus: user.status,
-        orgAccess:
-          session.orgId === null ||
-          user.isPlatformAdmin ||
+        orgAccess: sessionOrgAccess(
+          session,
+          user.isPlatformAdmin,
           membership !== undefined,
+        ),
       },
       new Date(),
     );

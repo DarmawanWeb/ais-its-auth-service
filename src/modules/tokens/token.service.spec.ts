@@ -1,4 +1,7 @@
-import { ROLE_PERMISSIONS } from '@darmawanweb/ais-its-contracts/auth';
+import {
+  AccessTokenClaimsSchema,
+  ROLE_PERMISSIONS,
+} from '@darmawanweb/ais-its-contracts/auth';
 import {
   loadConfig,
   ServiceUnavailableError,
@@ -158,6 +161,51 @@ describe('TokenService (spec §8.2 access tokens, 5-minute MFA challenges)', () 
         keyResolver: keys.keyResolver,
       }),
     ).resolves.toMatchObject({ id: SUBJECT.userId });
+  });
+
+  it('names the actor of a view (RFC 8693 act) without changing what the token grants', async () => {
+    const plain = decodeJwt(
+      (await tokens.issueAccessToken(SUBJECT)).accessToken,
+    );
+    expect(plain).not.toHaveProperty('act');
+
+    const view: AccessTokenSubject = {
+      ...SUBJECT,
+      roles: ['viewer'],
+      actor: { userId: SUBJECT.userId },
+    };
+    const { accessToken } = await tokens.issueAccessToken(view);
+    const claims = decodeJwt(accessToken);
+    expect(claims).toMatchObject({
+      sub: SUBJECT.userId,
+      org: SUBJECT.orgId,
+      roles: ['viewer'],
+      act: { sub: SUBJECT.userId },
+    });
+    // Every parser strips the extra claim instead of refusing the token:
+    // the contracts schema (kit verifier of every service, the web app) …
+    const parsed = AccessTokenClaimsSchema.safeParse(claims);
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).not.toHaveProperty('act');
+    // … so the kit's verifier accepts it with exactly the viewed role.
+    const principal = await verifyAccessToken(accessToken, {
+      issuer: config.AUTH_ISSUER,
+      audience: config.AUTH_AUDIENCE,
+      keyResolver: keys.keyResolver,
+    });
+    expect(principal.toJSON()).toEqual({
+      kind: 'user',
+      id: SUBJECT.userId,
+      sessionId: SUBJECT.sessionId,
+      orgId: SUBJECT.orgId,
+      roles: ['viewer'],
+      email: SUBJECT.email,
+      name: SUBJECT.name,
+    });
+    expect(principal.isPlatformAdmin).toBe(false);
+    expect([...principal.permissions].sort()).toEqual(
+      [...ROLE_PERMISSIONS.viewer].sort(),
+    );
   });
 
   it('publishes public keys only, with the RFC 7638 thumbprint as kid, and seals the private key', async () => {

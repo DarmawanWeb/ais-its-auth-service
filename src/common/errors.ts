@@ -288,4 +288,31 @@ export const AuthErrors = {
       code: 'ORGANIZATION_REQUIRED',
       title: 'Organization required',
     }),
+
+  /**
+   * The account is no platform administrator (any more): the kit guard's
+   * problem for `@RequirePlatformAdmin()` routes, for a token that predates
+   * the change.
+   */
+  platformAdminRequired: (): ForbiddenError =>
+    new ForbiddenError('This operation requires a platform administrator', {
+      code: 'PLATFORM_ADMIN_REQUIRED',
+    }),
+
+  /** The session is a view: exit it before starting another or switching organizations. */
+  viewAsActive: (): ConflictError =>
+    new ConflictError(
+      'The session is viewing the platform as another role; exit the view first (POST /auth/view-as/exit)',
+      {
+        code: 'VIEW_AS_ACTIVE',
+        title: 'View-as active',
+      },
+    ),
+
+  /** `POST /auth/view-as/exit` on a session that is no view. */
+  viewAsNotActive: (): ConflictError =>
+    new ConflictError('The session is not viewing the platform as a role', {
+      code: 'VIEW_AS_NOT_ACTIVE',
+      title: 'View-as not active',
+    }),
 } as const;

@@ -25,6 +25,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiExtraModels,
   ApiForbiddenResponse,
@@ -246,6 +247,10 @@ export class SessionsController {
       'Switch the active organization of the session (members, or super admins)',
   })
   @ApiOkResponse({ type: SwitchOrganizationResponseDto })
+  @ApiConflictResponse({
+    description:
+      'VIEW_AS_ACTIVE: the session is a view (POST /auth/view-as); leave it first (POST /auth/view-as/exit)',
+  })
   async switchOrganization(
     @Body() body: SwitchOrganizationDto,
     @CurrentPrincipal() principal: Principal,

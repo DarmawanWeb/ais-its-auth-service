@@ -23,6 +23,15 @@ export interface AccessTokenSubject {
   readonly roles: readonly Role[];
   readonly email: string;
   readonly name: string;
+  /**
+   * The person acting, on the tokens of a view (`POST /auth/view-as`): the
+   * super admin's own user id, signed as the RFC 8693 actor claim
+   * `act: { sub }`. Informational only — the contracts claim schema (and so
+   * the kit's verifier in every service and the web app's parser) strips
+   * members it does not know, so the claim grants nothing and breaks no
+   * consumer; access follows `roles` and `org` alone.
+   */
+  readonly actor?: { readonly userId: string } | undefined;
 }
 
 /** A signed access token. */
@@ -56,6 +65,7 @@ const MfaClaimsSchema = z.object({
  *
  * - access tokens: `iss`, `aud`, `sub`, `sid`, `org`, `roles`, `email`,
  *   `name`, `typ="access"`, `iat`, `exp` (`ACCESS_TOKEN_TTL`), header `kid`;
+ *   the tokens of a view also carry `act: { sub }` (RFC 8693 §4.1);
  * - MFA challenge tokens returned by a password login when MFA is enabled:
  *   5 minutes, `typ="mfa"` and the audience `<AUTH_AUDIENCE>:mfa`, so no
  *   service accepts them as access tokens; single use is enforced by the
@@ -73,7 +83,11 @@ export class TokenService {
     return `${this.config.AUTH_AUDIENCE}:mfa`;
   }
 
-  /** Signs an access token for `subject`. */
+  /**
+   * Signs an access token for `subject`.
+   *
+   * @see https://www.rfc-editor.org/rfc/rfc8693#section-4.1 (`act`, the actor claim of views)
+   */
   async issueAccessToken(
     subject: AccessTokenSubject,
     now: Date = new Date(),
@@ -88,6 +102,9 @@ export class TokenService {
       email: subject.email,
       name: subject.name,
       typ: ACCESS_TOKEN_TYPE,
+      ...(subject.actor === undefined
+        ? {}
+        : { act: { sub: subject.actor.userId } }),
     })
       .setProtectedHeader({ alg: ACCESS_TOKEN_ALGORITHM, kid, typ: 'JWT' })
       .setIssuer(this.config.AUTH_ISSUER)

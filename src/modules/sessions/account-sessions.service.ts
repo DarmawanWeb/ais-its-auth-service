@@ -10,12 +10,15 @@ import { Injectable } from '@nestjs/common';
 
 import { AuthErrors } from '../../common/errors.js';
 import { requireUser } from '../../common/principals.js';
-import type { SessionRow } from '../../db/database.js';
+import type { Executor, SessionRow } from '../../db/database.js';
 import { Transactions } from '../../db/transactions.js';
 import { accessRoles } from '../../domain/access-rules.js';
 import { MembershipsRepository } from '../accounts/memberships.repository.js';
 import { OrganizationsRepository } from '../accounts/organizations.repository.js';
-import { SessionsRepository } from '../accounts/sessions.repository.js';
+import {
+  isMissingSessionOrganization,
+  SessionsRepository,
+} from '../accounts/sessions.repository.js';
 import { UsersRepository } from '../accounts/users.repository.js';
 import {
   type IssuedAccessToken,
@@ -97,7 +100,11 @@ export class AccountSessionsService {
   /**
    * Makes `orgId` the active organization of the current session and issues
    * an access token with the roles of that membership (spec §13.1: members
-   * only, or super admins). Recorded as `auth.session.switch_org`.
+   * only, or super admins). Recorded as `auth.session.switch_org`. A view
+   * (`POST /auth/view-as`) keeps its organization: `409 VIEW_AS_ACTIVE`
+   * until it ends (as a real member of one organization, the viewed role
+   * could not switch either, and the account's own access must not come
+   * back through a switch).
    */
   async switchOrganization(
     principal: Principal,
@@ -119,7 +126,19 @@ export class AccountSessionsService {
     // Signed inside the transaction: when signing fails (no key loaded) the
     // session keeps its organization and no switch is recorded.
     const access = await this.transactions.run(async ({ tx, audit }) => {
-      if (!(await this.sessions.setOrg(actor.sessionId, orgId, tx))) {
+      // Locked: a view starting or ending meanwhile is seen.
+      const session = await this.sessions.lockActive(
+        actor.sessionId,
+        actor.id,
+        tx,
+      );
+      if (session === undefined) {
+        throw AuthErrors.invalidRefreshToken(
+          'The session was revoked; sign in again',
+        );
+      }
+      if (session.viewAsRole !== null) throw AuthErrors.viewAsActive();
+      if (!(await this.setOrg(session.id, orgId, tx))) {
         throw AuthErrors.invalidRefreshToken(
           'The session was revoked; sign in again',
         );
@@ -148,5 +167,24 @@ export class AccountSessionsService {
       return token;
     });
     return { access, activeOrgId: orgId };
+  }
+
+  /**
+   * `SessionsRepository.setOrg`, with `404 ORGANIZATION_NOT_FOUND` for an
+   * organization deleted after the switch checked it: the deletion commits
+   * while the update's foreign key check waits for its row lock.
+   */
+  private async setOrg(
+    sessionId: string,
+    orgId: string,
+    tx: Executor,
+  ): Promise<boolean> {
+    try {
+      return await this.sessions.setOrg(sessionId, orgId, tx);
+    } catch (error) {
+      if (isMissingSessionOrganization(error))
+        throw AuthErrors.organizationNotFound(orgId);
+      throw error;
+    }
   }
 }

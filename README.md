@@ -23,7 +23,9 @@ The auth service is the platform's identity provider and its security record kee
   constant-time behaviour for unknown accounts.
 - **Sessions** — rotating opaque refresh tokens in the `aisits_rt` cookie with reuse detection
   (a replayed token revokes its whole family), self-service session list/revocation, switching the
-  active organization.
+  active organization, and **view-as**: a super admin previews the platform as an `org_admin`,
+  `fleet_manager`, `authority` or `viewer` of one organization — the session's tokens carry
+  exactly that role until the exit, so every service enforces it.
 - **Tokens** — EdDSA (Ed25519) access tokens of spec §8.2, signing keys generated on first boot,
   sealed at rest, rotated on demand and retired automatically; the JWKS for every other service;
   the Traefik `forwardAuth` endpoint for upstreams that do not verify tokens themselves.
@@ -100,23 +102,24 @@ opens. On `SIGTERM` readiness turns `503`, the relay finishes its pass, the cons
 e-mail requests drain, NATS drains, the pool closes; queued records wait in the outbox for the next
 replica.
 
-| Path                            | What                                                                                                                                                                                                                  |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/main.ts` / `src/server.ts` | tracing, then `bootstrapService()` with cookies                                                                                                                                                                       |
-| `src/app.module.ts`             | database, NATS (`NOTIFY`, `AUDIT`), Valkey, kit auth with the local key resolver, the audit outbox, features                                                                                                          |
-| `src/db/`                       | drizzle schema, row types, `Transactions` (audited transactions) and `TransactionsModule` (kit `OutboxRelay`)                                                                                                         |
-| `src/config.ts`                 | zod environment schema (base variables + auth variables)                                                                                                                                                              |
-| `src/domain/`                   | pure rules: password policy/hashing, refresh rotation, access rules (incl. grantable scopes), TOTP, secret box, key life cycle, API key material and life cycle, origin policy, identity, audit labels, storable text |
-| `src/modules/authentication/`   | login, MFA verify, refresh, logout, sessions, switch-org, MFA enrollment, `verify`                                                                                                                                    |
-| `src/modules/keys/`             | signing keys, JWKS, rotation, retirement job                                                                                                                                                                          |
-| `src/modules/passwords/`        | forgot/reset/change, invitations, one-time tokens                                                                                                                                                                     |
-| `src/modules/organizations/`    | organizations, members and invitations                                                                                                                                                                                |
-| `src/modules/users/`            | `/me` and the user directory                                                                                                                                                                                          |
-| `src/modules/api-keys/`         | API keys and internal introspection                                                                                                                                                                                   |
-| `src/modules/audit-logs/`       | `GET /audit-logs`, `/audit-logs/actions`, the CSV export; `src/consumers/audit-log.consumer.ts` writes the log                                                                                                        |
-| `src/modules/bootstrap/`        | first-boot bootstrap, demo seeder, hourly housekeeping                                                                                                                                                                |
-| `migrations/`                   | forward-only SQL (`0001_init.sql` … `0005_audit_outbox.sql`)                                                                                                                                                          |
-| `test/`                         | integration tests against TimescaleDB, NATS and Valkey containers                                                                                                                                                     |
+| Path                            | What                                                                                                                                                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/main.ts` / `src/server.ts` | tracing, then `bootstrapService()` with cookies                                                                                                                                                                                |
+| `src/app.module.ts`             | database, NATS (`NOTIFY`, `AUDIT`), Valkey, kit auth with the local key resolver, the audit outbox, features                                                                                                                   |
+| `src/db/`                       | drizzle schema, row types, `Transactions` (audited transactions) and `TransactionsModule` (kit `OutboxRelay`)                                                                                                                  |
+| `src/config.ts`                 | zod environment schema (base variables + auth variables)                                                                                                                                                                       |
+| `src/domain/`                   | pure rules: password policy/hashing, refresh rotation, access rules (incl. grantable scopes), view-as, TOTP, secret box, key life cycle, API key material and life cycle, origin policy, identity, audit labels, storable text |
+| `src/modules/authentication/`   | login, MFA verify, refresh, logout, sessions, switch-org, view-as, MFA enrollment, `verify`                                                                                                                                    |
+| `src/modules/sessions/`         | sessions and refresh rotation, own sessions and switch-org, views (`ViewAsService`), the session liveness check                                                                                                                |
+| `src/modules/keys/`             | signing keys, JWKS, rotation, retirement job                                                                                                                                                                                   |
+| `src/modules/passwords/`        | forgot/reset/change, invitations, one-time tokens                                                                                                                                                                              |
+| `src/modules/organizations/`    | organizations, members and invitations                                                                                                                                                                                         |
+| `src/modules/users/`            | `/me` and the user directory                                                                                                                                                                                                   |
+| `src/modules/api-keys/`         | API keys and internal introspection                                                                                                                                                                                            |
+| `src/modules/audit-logs/`       | `GET /audit-logs`, `/audit-logs/actions`, the CSV export; `src/consumers/audit-log.consumer.ts` writes the log                                                                                                                 |
+| `src/modules/bootstrap/`        | first-boot bootstrap, demo seeder, hourly housekeeping                                                                                                                                                                         |
+| `migrations/`                   | forward-only SQL (`0001_init.sql` … `0006_session_view_as.sql`)                                                                                                                                                                |
+| `test/`                         | integration tests against TimescaleDB, NATS and Valkey containers                                                                                                                                                              |
 
 ## Data model
 
@@ -127,8 +130,9 @@ Schema `auth`, owned by `auth_svc`; [`migrations/0001_init.sql`](migrations/0001
 [`src/db/schema.ts`](src/db/schema.ts) (0003 and 0004 only add nullable columns and a `CHECK`;
 neither rewrites a table or decompresses an `audit_logs` chunk).
 [`0005_audit_outbox.sql`](migrations/0005_audit_outbox.sql) creates the kit's `outbox` table
-(`outboxTableSql()` of kit 0.3.0, read and written by the kit only, so not in `schema.ts`). Ids are
-UUID v7 generated by the application.
+(`outboxTableSql()` of kit 0.3.0, read and written by the kit only, so not in `schema.ts`).
+[`0006_session_view_as.sql`](migrations/0006_session_view_as.sql) adds the view-as columns of
+`sessions` (nullable, no rewrite). Ids are UUID v7 generated by the application.
 
 ```mermaid
 erDiagram
@@ -149,7 +153,7 @@ erDiagram
 | `organizations`          | `id`, `name`, `slug`, `kind`, `created_at`, `updated_at`                                                                                                                                                                                                                         | `slug` unique (DNS label pattern), `kind` ∈ shipping_company/authority/platform/research                                                  |
 | `users`                  | `id`, `email`, `name`, `password_hash` (PHC argon2id), `status`, `mfa_enabled`, `mfa_secret_enc`, `last_login_at`, `is_platform_admin`, timestamps                                                                                                                               | unique index on `lower(email)`; active ⇒ password; MFA enabled ⇒ secret                                                                   |
 | `memberships`            | `user_id`, `org_id`, `role`, `created_at`                                                                                                                                                                                                                                        | PK `(user_id, org_id)`, role ∈ org_admin/fleet_manager/authority/viewer, index `(org_id, role)`                                           |
-| `sessions`               | `id` (= refresh token family), `user_id`, `org_id` (active org), `created_at`, `last_used_at`, `revoked_at`, `ip` (`inet`), `user_agent`                                                                                                                                         | partial indexes on active sessions per user and per org                                                                                   |
+| `sessions`               | `id` (= refresh token family), `user_id`, `org_id` (active org; the viewed one during a view), `created_at`, `last_used_at`, `revoked_at`, `ip` (`inet`), `user_agent`, `view_as_role`, `view_as_started_at`, `view_as_return_org_id` (`0006`)                                   | partial indexes on active sessions per user and per org; view role ∈ org roles, role and start set together, return org only in a view    |
 | `refresh_tokens`         | `id`, `session_id`, `token_hash` (SHA-256 hex), `expires_at`, `used_at`, `created_at`                                                                                                                                                                                            | `token_hash` unique, cascade with the session                                                                                             |
 | `password_reset_tokens`  | `id`, `user_id`, `token_hash`, `purpose` (`reset` \| `invite`; only `reset` is issued, see invitations), `expires_at`, `used_at`                                                                                                                                                 | `token_hash` unique, partial index of open tokens                                                                                         |
 | `membership_invitations` | `id`, `org_id`, `user_id`, `role`, `name` (typed by the inviter), `invited_by`, `token_hash` (SHA-256 hex), `expires_at`, timestamps                                                                                                                                             | `token_hash` unique, one invitation per `(org_id, user_id)`; the membership is written on acceptance                                      |
@@ -179,7 +183,9 @@ validated per segment: a malformed `:id` answers `400 VALIDATION_FAILED` with th
 | `POST`   | `/api/v2/auth/mfa/verify`                                                                                  | public, throttled                                                            | `{ mfaToken, code }` → login response + cookie                                                                                                                                                   |
 | `POST`   | `/api/v2/auth/refresh`                                                                                     | public, `aisits_rt` cookie (`refreshCookie`), Origin check                   | `{ accessToken, expiresIn }` + rotated cookie                                                                                                                                                    |
 | `POST`   | `/api/v2/auth/logout`                                                                                      | public, cookie, Origin check                                                 | `204`, revokes the session, clears the cookie                                                                                                                                                    |
-| `POST`   | `/api/v2/auth/switch-org`                                                                                  | signed-in user (member, or super_admin)                                      | `{ orgId }` → `{ accessToken, expiresIn, activeOrgId }`                                                                                                                                          |
+| `POST`   | `/api/v2/auth/switch-org`                                                                                  | signed-in user (member, or super_admin)                                      | `{ orgId }` → `{ accessToken, expiresIn, activeOrgId }`; `409 VIEW_AS_ACTIVE` while the session is a view                                                                                        |
+| `POST`   | `/api/v2/auth/view-as`                                                                                     | `super_admin` (kit `@RequirePlatformAdmin()`; a view's token gets `403`)     | `{ orgId, role }` (`org_admin` \| `fleet_manager` \| `authority` \| `viewer`) → `{ accessToken, expiresIn, activeOrgId, viewAs }`: the session becomes a view (see _View-as_ below)              |
+| `POST`   | `/api/v2/auth/view-as/exit`                                                                                | signed-in user (any token of a view's session)                               | → `{ accessToken, expiresIn, activeOrgId, viewAs: null }`: the own access again, same session; `409 VIEW_AS_NOT_ACTIVE` without a view                                                           |
 | `POST`   | `/api/v2/auth/password/forgot`                                                                             | public, throttled                                                            | `{ email, locale? }` → always `202`; e-mails a reset link (30 min)                                                                                                                               |
 | `POST`   | `/api/v2/auth/password/reset`                                                                              | public, throttled per IP (failures)                                          | `{ token, password }` → `204`; also accepts invitations (writes the membership); revokes every session                                                                                           |
 | `POST`   | `/api/v2/auth/password/change`                                                                             | signed-in user                                                               | `{ currentPassword, newPassword }` → `204`; revokes the other sessions                                                                                                                           |
@@ -191,7 +197,7 @@ validated per segment: a malformed `:id` answers `400 VALIDATION_FAILED` with th
 | `GET`    | `/api/v2/auth/verify`                                                                                      | public route, validates the bearer token and that its session is active      | `200` with `X-User-Id`, `X-Org-Id`, `X-Roles` (Traefik `forwardAuth`), else `401` (also for the token of an ended session)                                                                       |
 | `GET`    | `/api/v2/auth/methodology`                                                                                 | signed-in user                                                               | catalog methods implemented here (none, see below)                                                                                                                                               |
 | `GET`    | `/.well-known/jwks.json`                                                                                   | public                                                                       | active + retiring public keys (`Cache-Control: max-age=60`)                                                                                                                                      |
-| `GET`    | `/api/v2/me`                                                                                               | signed-in user                                                               | profile, memberships, active org, roles, permissions                                                                                                                                             |
+| `GET`    | `/api/v2/me`                                                                                               | signed-in user                                                               | profile, memberships, active org, roles, permissions (of the token), `viewAs` (the session's view or `null`)                                                                                     |
 | `PATCH`  | `/api/v2/me`                                                                                               | signed-in user                                                               | `{ name }`                                                                                                                                                                                       |
 | `GET`    | `/api/v2/organizations?search&kind`                                                                        | `org:manage`                                                                 | all organizations, each with `memberCount` and `apiKeyCount` (keys that work now)                                                                                                                |
 | `GET`    | `/api/v2/organizations/stats?search`                                                                       | `org:manage`                                                                 | `{ total, byKind: { shipping_company, authority, platform, research } }` over every page                                                                                                         |
@@ -250,9 +256,47 @@ Path=/api/v2/auth; Max-Age=30d`; the token is 256 random bits stored as SHA-256.
   transient failure (database down, no signing key) the cookie is kept, and since the new access
   token is signed before the rotation commits, the retry with the same cookie succeeds.
 - Access tokens: EdDSA, `kid` header, 15 min, claims `iss, aud, sub, sid, org, roles, email, name,
-typ="access", iat, exp`; roles are recomputed from the memberships at every refresh and switch.
-  Membership changes do not invalidate issued access tokens (short TTL) but removal revokes the
-  member's refresh sessions in that organization.
+typ="access", iat, exp` (a view's tokens add `act`, below); roles are recomputed from the
+  memberships at every refresh and switch (a view keeps its role). Membership changes do not
+  invalidate issued access tokens (short TTL) but removal revokes the member's refresh sessions in
+  that organization.
+- **View-as** (0.2.2): a super admin — the token's `super_admin` role, and `users.is_platform_admin`
+  re-checked — turns their session into a view of one existing organization
+  (`POST /auth/view-as { orgId, role }`) as `org_admin`, `fleet_manager`, `viewer`, or `authority`
+  in organizations of kind `authority` only (`422 ROLE_NOT_GRANTABLE`, as for memberships); never
+  `super_admin` (`400`). The view is state of the session (`sessions.view_as_*`): the token of the
+  start and every refresh until `POST /auth/view-as/exit` carry exactly `roles: [<role>]` and
+  `org: <orgId>`, so this service, every other service (kit guard and tenancy rules) and the
+  gateway's `forwardAuth` enforce that role — a true preview, not a UI switch. `sub` stays the
+  super admin's own user id, so every service's audit records name the real person, and
+  `act: { sub }` (the RFC 8693 actor claim) names them again; the contracts claim schema strips
+  claims it does not know, so services and the web app accept it unchanged and it grants nothing.
+  Views do not nest: a view's token is no platform admin (`403 PLATFORM_ADMIN_REQUIRED`), and a
+  session that already is a view answers `409 VIEW_AS_ACTIVE` (exit first); `POST
+/auth/switch-org` answers `409 VIEW_AS_ACTIVE` too (a member of one organization cannot switch
+  either). The exit, with any token of the session, makes the organization active before the view
+  active again — none when there was none or it has been deleted since, also while the exit runs
+  — with the roles the account holds there now; it records `auth.view_as.end`. A refresh keeps a view only while the
+  account is a platform admin (otherwise it revokes the session, like a removed membership). A
+  view ends with its session (sign-out, revocation, disabled account, deleted viewed
+  organization); start and exit never touch the refresh cookie. `GET /me` reports the session's
+  view (`viewAs`: role, organization, the `realRoles` the exit restores, `returnOrgId`,
+  `startedAt`) for the web app's banner and exit button, while its `roles` and `permissions` stay
+  those of the presented token. A view previews permissions, it is no sandbox: what the viewed
+  role may change (member invitations, API keys, …) is changed for real and recorded under the
+  super admin's id, so the web app's banner must say so; a read-only preview would need a claim
+  other services can refuse writes on, i.e. a contracts release. Start and exit
+  revoke no token: the super admin's earlier tokens keep their claims until they expire (the web
+  app replaces its token with the answer), and so do a view's after the exit. Start, exit and
+  switch-org issue a new access token of the session from an access token, like switch-org always
+  did; a revoked session's tokens are refused on this service's routes, so none of them outlives
+  the session here. **Accepted risk:** since the exit takes any token of the session, whoever
+  holds a view's token (e.g. a leaked `roles: [viewer]` one) can trade it for the account's own
+  access — `super_admin` — for the rest of the session, as switch-org has always traded any token
+  of a session for another organization's. It never yields more than the account holds now (the
+  exit recomputes the roles from the database: a demoted admin gets no `super_admin` back), and
+  binding the exit to the refresh cookie would not stop a same-origin script, which can call the
+  refresh with the cookie anyway.
 - Signing keys: Ed25519, generated on first boot when none is active (advisory lock), private JWK
   sealed with AES-256-GCM (key from `KEY_ENCRYPTION_SECRET` via HKDF-SHA256, random 12-byte IV,
   tag stored, bound to the kid). Rotation demotes the active key to `retiring` (still in the
@@ -322,7 +366,8 @@ typ="access", iat, exp`; roles are recomputed from the memberships at every refr
 `LAST_ORG_ADMIN`, `ORGANIZATION_SLUG_TAKEN`, `ORGANIZATION_PROTECTED`, `ORGANIZATION_KIND_CONFLICT`,
 `ROLE_NOT_GRANTABLE` (422), `NOT_A_MEMBER`, `CANNOT_CHANGE_OWN_STATUS`,
 `INVALID_STATUS_TRANSITION`, `MFA_ALREADY_ENABLED`, `MFA_NOT_ENABLED`, `MFA_SETUP_REQUIRED`,
-`ORGANIZATION_REQUIRED` (see [`src/common/errors.ts`](src/common/errors.ts)).
+`ORGANIZATION_REQUIRED`, `VIEW_AS_ACTIVE` (409), `VIEW_AS_NOT_ACTIVE` (409) (see
+[`src/common/errors.ts`](src/common/errors.ts)); `PLATFORM_ADMIN_REQUIRED` (403) is the kit's.
 
 ## Events
 
@@ -334,6 +379,12 @@ typ="access", iat, exp`; roles are recomputed from the memberships at every refr
 
 Audited actions of this service: `auth.login.succeeded`, `auth.login.failed`, `auth.logout`,
 `auth.refresh.reuse_detected`, `auth.session.revoke`, `auth.session.switch_org`,
+`auth.view_as.start` (`meta.role`) and `auth.view_as.end` (`meta.role`, `meta.startedAt`,
+`meta.reason`: `exit` or `logout`) — both in the viewed organization (target `session`), so its
+`audit:read` holders see who viewed it, and naming no other organization (neither the one the
+super admin came from nor the one they return to: another tenant's id is none of those readers'
+business); a view that ends with its session otherwise (revocation, password reset, disabled
+account, deleted organization, expiry) gets no end record of its own —,
 `auth.password.change`, `auth.password.reset`, `auth.password.reset_request`,
 `auth.invite.accept` (with the joined `orgId`), `auth.mfa.enable`, `auth.mfa.disable`,
 `auth.signing_key.rotate`, `membership.invite`, `membership.invite.resend` and
@@ -448,18 +499,38 @@ open http://localhost:3001/docs                                  # Swagger UI
   values) and its interceptor, the methodology list (the 13 `security` methods of the catalog), the CSV export (quoting,
   formula neutralization, file name), audited transactions (`Transactions`: records on the
   transaction's connection with the names read in the transaction, the relay woken only after a
-  commit that queued some, nothing queued after a rollback), the CLI failure log (no sealed MFA
+  commit that queued some, nothing queued after a rollback, savepoint steps released or undone
+  with their records while the transaction goes on), the foreign key violation of
+  `sessions.org_id` told apart from other failures (also sanitized), the CLI failure log (no sealed MFA
   secret, argon2id hash or other bound value in message or stack, exit code 1), the rotation
   grace period bounds, the kit's sanitization of failed `users` writes (no
   password hash), signing key life cycle, key material (RFC 8037 thumbprint vector), token service
-  (claims, JWKS verification, rotation, MFA challenges), the demo seed guard, configuration.
+  (claims, JWKS verification, rotation, MFA challenges, a view's `act` claim stripped by the
+  contracts schema and the kit verifier with exactly the viewed role), view-as rules (who may start
+  a view, in which order the refusals apply, `authority` only in authority organizations, the
+  roles of a view's tokens and of other sessions, what keeps a view alive at a refresh, where the
+  exit returns), the view-as audit entries (naming no other organization), the demo seed guard,
+  configuration.
 - **Integration** (`test/*.int.test.ts`): the real `AppModule` against `timescale/timescaledb-ha:pg17`,
   `nats:2.11-alpine` and `valkey/valkey:8-alpine` started once by
   [`test/support/global-setup.ts`](test/support/global-setup.ts); each file starts from emptied
   tables. Covered: health/migrations/hypertable policies, bootstrap, JWKS verification with `jose`,
   rotation and post-grace retirement, forwardAuth headers, login cookie flags, refresh rotation and
   reuse detection (the stolen family's access token refused by `/me` and `/auth/verify`), transient
-  refresh failures keeping the cookie, logout (its access token refused), sessions, switch-org,
+  refresh failures keeping the cookie, logout (its access token refused), sessions, switch-org
+  (also `404` for an organization whose deletion commits while the switch waits for it — a second
+  connection holds the organization's row lock and deletes it once the switch waits),
+  view-as (the start's token: exactly the viewed role and organization, `sub` and `act` the super
+  admin, verified by the kit with the published JWKS and passed on by `/auth/verify`; a viewer
+  view refused on the `org_admin`-only and platform routes of this service, an `org_admin` view
+  confined to its organization and refused `ais:ingest`; refusals for non-admins, a withdrawn
+  platform role, `super_admin` and unknown roles, unknown organizations, `authority` outside
+  authority organizations, nested views and switch-org during a view; concurrent starts of one
+  session; refreshes keeping the view; the exit restoring the super admin in the same session,
+  also to no organization, after the former one was deleted or while it is being deleted (the same
+  second-connection race); a view revoked at the refresh once the platform role is gone;
+  `GET /me`; the `auth.view_as.*` records in the viewed organization's log, naming no other
+  organization, also for a sign-out),
   sign-in with a malformed `X-Forwarded-For`, throttling (per e-mail and per IP), disabled
   accounts, MFA with real TOTP codes, forgot/reset (asserting the `NOTIFY` event, single use, no
   hashing for bad links, per-IP throttle, a reset racing a disable held by a second connection),
@@ -586,6 +657,13 @@ TESTCONTAINERS_RYUK_DISABLED=true pnpm test:int          # TEST_LOG_LEVEL=debug 
 can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once; records that
     failed `maxDeliver` times on transient errors carry the last error and can be republished once
     the cause is fixed.
+- **Upgrading from 0.2.1** (rolling updates are fine): migration `0006` only adds nullable columns
+  and `CHECK`s to `sessions`, so 0.2.1 replicas keep working on the upgraded schema — but they do
+  not know views: they answer `POST /auth/view-as` and `/auth/view-as/exit` with `404`, return
+  `/me` without `viewAs`, and a refresh or switch-org they serve for a view's session issues the
+  super admin's own token (switch-org also moves the view's organization). Nobody gains anything a
+  super admin does not hold, but the preview is unreliable until every replica runs 0.2.2: finish
+  the rollout before the web app offers view-as.
 - **Upgrading from 0.2.0** (rolling updates are fine; no migration): 0.2.1 sends the names of its
   records in `audit.recorded.v1` `labels` (contracts 0.4.1) instead of `meta.auditLabels`, and
   still reads `meta.auditLabels` from 0.2.0 records left in the outbox or the stream. While both
@@ -621,6 +699,24 @@ can never be stored: … (SQLSTATE …)`, delivery count 1) arrive there at once
   there the token of an ended session keeps working until it expires (at most `ACCESS_TOKEN_TTL`),
   and only the refresh fails. An opt-in check in the kit (or a shared revocation list) would close
   that window platform-wide; spec §8.3 should name it.
+- **View-as (0.2.2)** — spec §8 has no way for a super admin to see the platform as another role;
+  this service adds it without changing the contracts (no release of
+  `@darmawanweb/ais-its-contracts`): a view's access tokens use the §8.2 claims unchanged — exactly
+  the viewed role in `roles`, the viewed organization in `org`, the super admin in `sub` — so every
+  service enforces the role with the kit as it is. The one extra claim, `act: { sub }` (RFC 8693
+  §4.1, the actor), is informational: `AccessTokenClaimsSchema` is a non-strict `z.object` that
+  strips members it does not know (every contracts version since 0.1.0), so the kit's verifier
+  in every service and the web app's token parser accept the token and drop it; nothing grants or
+  refuses on it. The view itself is state of the session (`sessions.view_as_*`, migration `0006`),
+  reported by `GET /me` (`viewAs`). The organization left for the view
+  (`view_as_return_org_id`) has no foreign key on purpose: an organization's deletion locks the
+  organization and then its sessions, an exit its session first, and a foreign key action on that
+  column could deadlock the two; the exit checks that the organization still exists. The role is
+  checked against the organization's kind when the view starts (under a share lock of the
+  organization, so a concurrent kind change waits): a later kind change does not end an
+  `authority` view (it grants nothing the super admin lacks). Spec §8.4 should name view-as and
+  the `act` claim if other services ever need to tell a view's token apart (e.g. to refuse writes
+  in a preview), which needs a contracts release.
 - **Who grants `ais:ingest`** — spec §8.1/§8.4 list the scope but do not say who may grant it.
   The ingestor accepts any key holding it, whatever the key's organization, and the AIS feed is
   shared by every tenant (§8.5), so this service reserves it to super admins

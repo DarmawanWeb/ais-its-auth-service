@@ -42,7 +42,24 @@ export interface AuditedTransaction {
    * `organization.delete`).
    */
   readonly audit: AuditRecorder;
+  /**
+   * Runs `step` under a savepoint of this transaction, so that a statement
+   * failing in it (e.g. a constraint violation the caller expects) does not
+   * abort the transaction: on an error the step is undone (`ROLLBACK TO
+   * SAVEPOINT`, records it queued included) and the error is rethrown, and
+   * the transaction goes on; on success the savepoint is released. Use it
+   * instead of drizzle's `transaction()` on {@link tx}, which would issue
+   * `BEGIN`/`COMMIT` on this connection. Steps may nest.
+   */
+  readonly savepoint: <T>(step: () => Promise<T>) => Promise<T>;
 }
+
+/**
+ * Name of the savepoints of {@link AuditedTransaction.savepoint}: a nested
+ * one shadows the outer one until it is released (PostgreSQL keeps both and
+ * rolls back to or releases the newest), so one name serves every level.
+ */
+const SAVEPOINT = 'step';
 
 /**
  * Transactions of the audited changes (CORE-10): the change and its audit
@@ -88,6 +105,20 @@ export class Transactions {
           queued.records += 1;
           const labelled = await this.labelled(tx, entry, principal, request);
           return this.audits.enqueue(client, labelled, principal, request);
+        },
+        savepoint: async (step) => {
+          const before = queued.records;
+          await client.query(`SAVEPOINT ${SAVEPOINT}`);
+          try {
+            const value = await step();
+            await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+            return value;
+          } catch (error) {
+            await client.query(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`);
+            await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+            queued.records = before;
+            throw error;
+          }
         },
       });
     });

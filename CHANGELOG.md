@@ -6,6 +6,73 @@ All notable changes to `ais-its-auth-service` are documented in this file. The f
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-01
+
+Super admins can view the platform as an organization role ("view-as"). Migration `0006` only
+adds nullable columns and `CHECK`s to `sessions`; 0.2.1 replicas keep working on the upgraded
+schema but ignore views (see _Upgrading from 0.2.1_ in the README). Contracts and kit are
+unchanged (`@darmawanweb/ais-its-contracts` 0.4.2, `@darmawanweb/ais-its-nest` 0.3.2): the access
+token claims keep their schema.
+
+### Added
+
+- `POST /api/v2/auth/view-as` `{ orgId, role }` (super admins only, kit `@RequirePlatformAdmin()`,
+  and `users.is_platform_admin` re-checked): turns the caller's session into a view of one
+  organization as `org_admin`, `fleet_manager`, `authority` (organizations of kind `authority`
+  only, `422 ROLE_NOT_GRANTABLE` otherwise) or `viewer` — never `super_admin` (`400`). The
+  returned access token, and every refresh until the exit, carries exactly that role in that
+  organization, so every service enforces that role's permissions and tenancy; `sub` stays the
+  super admin's own user id (audit records name the real person), and the token names them as
+  the RFC 8693 actor `act: { sub }` — an extra claim the contracts claim schema strips, so no
+  consumer changes. The organization must exist (`404 ORGANIZATION_NOT_FOUND`); views do not
+  nest (a view's token gets `403 PLATFORM_ADMIN_REQUIRED`, a session that already is a view
+  `409 VIEW_AS_ACTIVE`). The refresh cookie is not touched.
+- `POST /api/v2/auth/view-as/exit`: ends the view of the caller's session and returns a token
+  with the account's own access in the same session — the organization active before the view
+  (none when it was none or has been deleted since, also when its deletion commits while the
+  exit runs: the exit's update is undone to a savepoint and redone without an organization), with
+  the roles recomputed from the database. `409 VIEW_AS_NOT_ACTIVE` without a view. It takes any
+  access token of the session, so a view's token can be traded for the account's own access, as
+  switch-org trades any token for another organization's: an accepted risk (README, _API_,
+  **View-as**).
+  A view is the real role, not a read-only preview: what the viewed role may change is changed
+  for real, audited under the super admin (the API descriptions say so for the web app's banner).
+- `GET /api/v2/me` (and `PATCH /me`) returns `viewAs`: `null`, or `{ role, orgId, orgName,
+orgSlug, orgKind, realRoles, returnOrgId, startedAt }` of the session's view, for the web app's
+  banner and exit button.
+- Audit records `auth.view_as.start` (`meta.role`) and `auth.view_as.end` (`meta.role`,
+  `meta.startedAt`, `meta.reason`: `exit` or `logout`), both in the viewed organization (target
+  `session`), through the transactional outbox. They name no other organization: the viewed
+  organization's admins read them.
+- `AuditedTransaction.savepoint` (`Transactions.run`): a step under a savepoint, undone with its
+  records when it throws while the transaction goes on.
+- Migration `0006_session_view_as.sql`: `sessions.view_as_role`, `view_as_started_at` and
+  `view_as_return_org_id`, with `CHECK`s (the role is an organization role; role and start time
+  are set together; a return organization only during a view).
+- Error codes `VIEW_AS_ACTIVE` and `VIEW_AS_NOT_ACTIVE` (409).
+
+### Changed
+
+- `POST /auth/switch-org` answers `409 VIEW_AS_ACTIVE` while the session is a view (leave it
+  first), and locks the session row while it switches.
+- A refresh during a view keeps issuing the viewed role (no membership backs a view; it holds
+  while the account is a platform admin, otherwise the refresh revokes the session like a
+  removed membership). Signing out of a view also records `auth.view_as.end`.
+- `openapi.json` regenerated (0.2.2): the two routes, `StartViewAsDto`, `ViewAsDto`,
+  `ViewAsResponseDto`, `MeDto.viewAs`, the `409` of switch-org.
+
+### Fixed
+
+- A refresh racing a revocation of its session (sign-out elsewhere, password reset, disabled
+  account, removed member, deleted organization) could still rotate it and return an access token
+  of the revoked session (refused here at once, but accepted by the other services until it
+  expired). The refresh now locks the session row (`FOR NO KEY UPDATE`, the lock its
+  `last_used_at` update took anyway) before deciding, so it waits for such a revocation and then
+  refuses; view starts, ends and organization switches take the same lock.
+- `POST /auth/switch-org` racing the deletion of the organization it switches to answered
+  `500 INTERNAL_ERROR` (the foreign key `sessions_org_id_fkey` violated once the deletion
+  committed, its name shown outside production); it answers `404 ORGANIZATION_NOT_FOUND`.
+
 ## [0.2.1] - 2026-11-29
 
 Patch release: `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
@@ -266,7 +333,8 @@ expiry and rotation grace periods (see the README, Operations).
   `aisits_auth_audit_logs_persisted_total`; unit and integration tests; OpenAPI document; Docker
   image.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/DarmawanWeb/ais-its-auth-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-auth-service/releases/tag/v0.1.0

@@ -321,6 +321,9 @@
               }
             }
           },
+          "409": {
+            "description": "VIEW_AS_ACTIVE: the session is a view (POST /auth/view-as); leave it first (POST /auth/view-as/exit)"
+          },
           "default": {
             "description": "Problem details (RFC 9457)",
             "content": {
@@ -439,6 +442,100 @@
           }
         },
         "summary": "Revoke one of the own sessions (sign out a device)",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v2/auth/view-as": {
+      "post": {
+        "description": "Turns the session into a view: the returned access token, and every refresh until POST /auth/view-as/exit, carries exactly the viewed role in the viewed organization (sub stays the caller; act.sub, RFC 8693, names the caller too), so every service enforces that role. A view is the real role, not a read-only preview: whatever the viewed role may change (e.g. member invitations, API keys) is changed for real and audited under the caller; say so wherever the view is shown. Requires a platform administrator (super_admin): other users — and the tokens of a view, so views do not nest — get 403 PLATFORM_ADMIN_REQUIRED. A session that already is a view gets 409 VIEW_AS_ACTIVE (exit first); POST /auth/switch-org answers 409 VIEW_AS_ACTIVE during a view. Recorded as auth.view_as.start in the viewed organization.",
+        "operationId": "ViewAsController_start",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartViewAsDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewAsResponseDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "PLATFORM_ADMIN_REQUIRED, ACCOUNT_DISABLED"
+          },
+          "404": {
+            "description": "ORGANIZATION_NOT_FOUND"
+          },
+          "409": {
+            "description": "VIEW_AS_ACTIVE"
+          },
+          "422": {
+            "description": "ROLE_NOT_GRANTABLE (authority outside organizations of kind authority)"
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "summary": "View the platform as an organization role (super_admin): org_admin, fleet_manager, authority or viewer of one organization",
+        "tags": [
+          "auth"
+        ],
+        "x-required-roles": [
+          "super_admin"
+        ]
+      }
+    },
+    "/api/v2/auth/view-as/exit": {
+      "post": {
+        "description": "Any access token of the session (normally the view's own). The organization active before the view becomes active again (null when it was none or no longer exists, also when it is deleted during the exit) with the roles the account holds there now (e.g. super_admin). Recorded as auth.view_as.end (reason exit) in the viewed organization.",
+        "operationId": "ViewAsController_exit",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewAsResponseDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "VIEW_AS_NOT_ACTIVE"
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Leave the view: an access token with the own access again, in the same session",
         "tags": [
           "auth"
         ]
@@ -696,7 +793,7 @@
             }
           }
         },
-        "summary": "The signed-in user, memberships, active organization, roles and permissions",
+        "summary": "The signed-in user, memberships, active organization, roles and permissions, and the view of a super admin viewing as a role",
         "tags": [
           "me"
         ]
@@ -2392,7 +2489,7 @@
   "info": {
     "title": "AIS Maritime Intelligence — AIS ITS Auth Service",
     "description": "Identity, organizations, memberships and roles, sessions, JWT signing keys and JWKS, API keys, MFA and the central audit log",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "contact": {}
   },
   "tags": [
@@ -2892,6 +2989,137 @@
           "total"
         ]
       },
+      "StartViewAsDto": {
+        "type": "object",
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The organization to view"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "org_admin",
+              "fleet_manager",
+              "authority",
+              "viewer"
+            ],
+            "description": "The role to view as; never super_admin, authority only in organizations of kind authority"
+          }
+        },
+        "required": [
+          "orgId",
+          "role"
+        ]
+      },
+      "ViewAsDto": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "org_admin",
+              "fleet_manager",
+              "authority",
+              "viewer"
+            ],
+            "description": "The viewed role: the only role of the session's access tokens until the view ends"
+          },
+          "orgId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The viewed organization: the active organization of those tokens"
+          },
+          "orgName": {
+            "type": "string",
+            "example": "PT Pelayaran Nusantara"
+          },
+          "orgSlug": {
+            "type": "string",
+            "example": "pelayaran-nusantara"
+          },
+          "orgKind": {
+            "type": "string",
+            "enum": [
+              "shipping_company",
+              "authority",
+              "platform",
+              "research"
+            ]
+          },
+          "realRoles": {
+            "type": "array",
+            "description": "Roles of the account outside the view: those of the token POST /auth/view-as/exit returns (e.g. [\"super_admin\"])",
+            "items": {
+              "type": "string",
+              "enum": [
+                "super_admin",
+                "org_admin",
+                "fleet_manager",
+                "authority",
+                "viewer"
+              ]
+            }
+          },
+          "returnOrgId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true,
+            "description": "The organization active again after the exit: the one active before the view (null: none)"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "role",
+          "orgId",
+          "orgName",
+          "orgSlug",
+          "orgKind",
+          "realRoles",
+          "returnOrgId",
+          "startedAt"
+        ]
+      },
+      "ViewAsResponseDto": {
+        "type": "object",
+        "properties": {
+          "accessToken": {
+            "type": "string",
+            "description": "EdDSA JWT (spec §8.2)"
+          },
+          "expiresIn": {
+            "type": "number",
+            "example": 900,
+            "description": "Lifetime in seconds"
+          },
+          "activeOrgId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true,
+            "description": "Active organization of the token: the viewed one, or after the exit the one active before the view"
+          },
+          "viewAs": {
+            "nullable": true,
+            "description": "The view after the call (as in GET /me); null after the exit",
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ViewAsDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accessToken",
+          "expiresIn",
+          "activeOrgId",
+          "viewAs"
+        ]
+      },
       "MfaSetupDto": {
         "type": "object",
         "properties": {
@@ -3084,6 +3312,16 @@
                 "report:read"
               ]
             }
+          },
+          "viewAs": {
+            "nullable": true,
+            "description": "The session's view while a super admin views the platform as an organization role (show a banner and POST /auth/view-as/exit), else null. The view is the real role, not a read-only preview: what it may change is changed for real (audited under the super admin), which the banner should say. It describes the session, which every refresh follows; roles and permissions above describe the presented token.",
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ViewAsDto"
+              }
+            ]
           }
         },
         "required": [
@@ -3099,7 +3337,8 @@
           "memberships",
           "activeOrgId",
           "roles",
-          "permissions"
+          "permissions",
+          "viewAs"
         ]
       },
       "UpdateMeDto": {

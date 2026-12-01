@@ -1,7 +1,8 @@
-import { ROLES } from '@darmawanweb/ais-its-contracts/auth';
+import { type OrgRole, ROLES } from '@darmawanweb/ais-its-contracts/auth';
 import { ApiProperty } from '@nestjs/swagger';
 import {
   IsEmail,
+  IsIn,
   IsString,
   IsUUID,
   Length,
@@ -10,7 +11,9 @@ import {
 } from 'class-validator';
 
 import { EmailInput } from '../../../common/dto.js';
-import { MembershipDto, UserDto } from '../../users/dto/user.dto.js';
+import { VIEW_AS_ROLES } from '../../../domain/view-as.js';
+import type { ViewAsChange } from '../../sessions/view-as.service.js';
+import { MembershipDto, UserDto, ViewAsDto } from '../../users/dto/user.dto.js';
 import type { SignedIn } from '../authentication.service.js';
 
 /** `POST /auth/login`. */
@@ -128,6 +131,49 @@ export class SwitchOrganizationResponseDto extends AccessTokenDto {
   }) {
     super(result.access);
     this.activeOrgId = result.activeOrgId;
+  }
+}
+
+/** `POST /auth/view-as`: the organization and the role to view the platform as. */
+export class StartViewAsDto {
+  @ApiProperty({ format: 'uuid', description: 'The organization to view' })
+  @IsUUID()
+  readonly orgId!: string;
+
+  @ApiProperty({
+    enum: VIEW_AS_ROLES,
+    description:
+      'The role to view as; never super_admin, authority only in organizations of kind authority',
+  })
+  @IsIn(VIEW_AS_ROLES)
+  readonly role!: OrgRole;
+}
+
+/**
+ * Result of `POST /auth/view-as` and `POST /auth/view-as/exit`: the new
+ * access token of the same session (the refresh cookie is unchanged).
+ */
+export class ViewAsResponseDto extends AccessTokenDto {
+  @ApiProperty({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Active organization of the token: the viewed one, or after the exit the one active before the view',
+  })
+  readonly activeOrgId: string | null;
+
+  @ApiProperty({
+    type: ViewAsDto,
+    nullable: true,
+    description: 'The view after the call (as in GET /me); null after the exit',
+  })
+  readonly viewAs: ViewAsDto | null;
+
+  constructor(change: ViewAsChange) {
+    super(change.access);
+    this.activeOrgId = change.activeOrgId;
+    this.viewAs = change.view === null ? null : new ViewAsDto(change.view);
   }
 }
 

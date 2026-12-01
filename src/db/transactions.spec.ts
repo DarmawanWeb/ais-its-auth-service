@@ -27,12 +27,17 @@ const LABELS: AuditLabels = {
  */
 const LABELLED: AuditEntry = { ...ENTRY, labels: LABELS };
 
-/** A pool whose one connection logs its statements, an audit service and a relay that log their calls. */
+/**
+ * A pool whose one connection logs its statements (the first word; savepoint
+ * statements in full), an audit service and a relay that log their calls.
+ */
 function setup() {
   const log: string[] = [];
   const client = {
     query: vi.fn((text: string) => {
-      log.push(text.split(' ')[0] ?? text);
+      log.push(
+        text.includes('SAVEPOINT') ? text : (text.split(' ')[0] ?? text),
+      );
       return Promise.resolve({ rows: [], rowCount: 0 });
     }),
     release: vi.fn(),
@@ -130,6 +135,57 @@ describe('Transactions', () => {
     ).rejects.toThrow('the change failed');
     expect(log).toEqual(['BEGIN', 'labels', 'enqueue(client)', 'ROLLBACK']);
     expect(relay.notify).not.toHaveBeenCalled();
+  });
+
+  it('releases the savepoint of a step that succeeds', async () => {
+    const { log, transactions } = setup();
+    const result = await transactions.run(({ savepoint }) =>
+      savepoint(() => Promise.resolve(7)),
+    );
+    expect(result).toBe(7);
+    expect(log).toEqual([
+      'BEGIN',
+      'SAVEPOINT step',
+      'RELEASE SAVEPOINT step',
+      'COMMIT',
+    ]);
+  });
+
+  it('undoes a failed step, its records included, and goes on with the transaction', async () => {
+    const { log, relay, transactions } = setup();
+    const failure = new Error('the step failed');
+    const result = await transactions.run(async ({ audit, savepoint }) => {
+      await expect(
+        savepoint(async () => {
+          await audit(ENTRY);
+          throw failure;
+        }),
+      ).rejects.toBe(failure);
+      return 'went on';
+    });
+    expect(result).toBe('went on');
+    expect(log).toEqual([
+      'BEGIN',
+      'SAVEPOINT step',
+      'labels',
+      'enqueue(client)',
+      'ROLLBACK TO SAVEPOINT step',
+      'RELEASE SAVEPOINT step',
+      'COMMIT',
+    ]);
+    // Its record was undone with it: nothing to publish.
+    expect(relay.notify).not.toHaveBeenCalled();
+  });
+
+  it('keeps the records queued before a failed step', async () => {
+    const { relay, transactions } = setup();
+    await transactions.run(async ({ audit, savepoint }) => {
+      await audit(ENTRY);
+      await savepoint(() => Promise.reject(new Error('the step failed'))).catch(
+        () => undefined,
+      );
+    });
+    expect(relay.notify).toHaveBeenCalledTimes(1);
   });
 
   it('queues a record outside a transaction on the pool (durable, not atomic)', async () => {

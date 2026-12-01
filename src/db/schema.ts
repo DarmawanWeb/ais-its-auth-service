@@ -81,7 +81,12 @@ export const memberships = serviceSchema.table(
   ],
 );
 
-/** Sessions (refresh token families); `orgId` is the active organization. */
+/**
+ * Sessions (refresh token families); `orgId` is the active organization. A
+ * super admin's session can be a view (`0006_session_view_as.sql`): its
+ * tokens carry only `viewAsRole` in `orgId` until the view ends, which makes
+ * `viewAsReturnOrgId` active again.
+ */
 export const sessions = serviceSchema.table(
   'sessions',
   {
@@ -98,6 +103,18 @@ export const sessions = serviceSchema.table(
     revokedAt: timestamp('revoked_at'),
     ip: pg.inet('ip'),
     userAgent: pg.text('user_agent'),
+    /** The viewed role while the session is a view, else `null`. */
+    viewAsRole: pg.text('view_as_role', {
+      enum: ['org_admin', 'fleet_manager', 'authority', 'viewer'],
+    }),
+    /** Start of the view; set exactly when {@link viewAsRole} is. */
+    viewAsStartedAt: timestamp('view_as_started_at'),
+    /**
+     * Organization active before the view (`null`: none). No foreign key
+     * (see the migration): it may name a deleted organization, which the
+     * exit checks.
+     */
+    viewAsReturnOrgId: pg.uuid('view_as_return_org_id'),
   },
   (table) => [
     pg

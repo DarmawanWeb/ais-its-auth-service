@@ -10,6 +10,7 @@ import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { FastifyRequest } from 'fastify';
 
 import { requireUser } from '../../common/principals.js';
+import { type ViewState, ViewAsService } from '../sessions/view-as.service.js';
 import {
   ListUsersQuery,
   UpdateMeDto,
@@ -22,16 +23,23 @@ import { type Profile, UsersService } from './users.service.js';
 @ApiTags('me')
 @Controller('me')
 export class MeController {
-  constructor(private readonly users: UsersService) {}
+  constructor(
+    private readonly users: UsersService,
+    private readonly views: ViewAsService,
+  ) {}
 
   @Get()
   @ApiOperation({
     summary:
-      'The signed-in user, memberships, active organization, roles and permissions',
+      'The signed-in user, memberships, active organization, roles and permissions, and the view of a super admin viewing as a role',
   })
   @ApiOkResponse({ type: MeDto })
   async me(@CurrentPrincipal() principal: Principal): Promise<MeDto> {
-    return meDto(principal, await this.users.profile(principal));
+    const [profile, view] = await Promise.all([
+      this.users.profile(principal),
+      this.views.current(principal),
+    ]);
+    return meDto(principal, profile, view);
   }
 
   @Patch()
@@ -42,10 +50,8 @@ export class MeController {
     @CurrentPrincipal() principal: Principal,
     @Req() request: FastifyRequest,
   ): Promise<MeDto> {
-    return meDto(
-      principal,
-      await this.users.rename(principal, body.name, request),
-    );
+    const profile = await this.users.rename(principal, body.name, request);
+    return meDto(principal, profile, await this.views.current(principal));
   }
 }
 
@@ -101,11 +107,20 @@ export class UsersController {
   }
 }
 
-function meDto(principal: Principal, profile: Profile): MeDto {
+function meDto(
+  principal: Principal,
+  profile: Profile,
+  view: ViewState | null,
+): MeDto {
   const user = requireUser(principal);
-  return new MeDto(profile.user, profile.memberships, {
-    activeOrgId: user.orgId,
-    roles: user.roles,
-    permissions: user.permissions,
-  });
+  return new MeDto(
+    profile.user,
+    profile.memberships,
+    {
+      activeOrgId: user.orgId,
+      roles: user.roles,
+      permissions: user.permissions,
+    },
+    view,
+  );
 }
